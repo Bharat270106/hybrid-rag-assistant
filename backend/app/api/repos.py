@@ -1,3 +1,4 @@
+import asyncio
 import json
 import shutil
 import tempfile
@@ -191,6 +192,10 @@ def _parse_chunk_sizes_form(raw_values: list[str] | None) -> list[int]:
         ) from exc
 
 
+def _rmtree_ignore_errors(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
 async def _read_upload_with_limit(upload: UploadFile, max_bytes: int) -> bytes:
     chunks: list[bytes] = []
     total = 0
@@ -329,7 +334,7 @@ async def upload_repository(
             detail="Provide either a .zip archive or uploaded files, not both or neither",
         )
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="rag-upload-"))
+    temp_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="rag-upload-"))
     try:
         if has_archive and archive is not None:
             archive_name = archive.filename or "upload.zip"
@@ -339,11 +344,12 @@ async def upload_repository(
                     detail="Uploaded archive must be a .zip file",
                 )
             raw_bytes = await _read_upload_with_limit(archive, settings.max_upload_bytes)
-            extract_zip_safely(
+            await asyncio.to_thread(
+                extract_zip_safely,
                 raw_bytes,
                 temp_dir,
-                max_bytes=settings.max_upload_bytes,
-                max_files=settings.max_upload_files,
+                settings.max_upload_bytes,
+                settings.max_upload_files,
             )
             default_name = Path(archive_name).stem or "uploaded-repo"
             source_uri = f"upload://{archive_name}"
@@ -361,11 +367,12 @@ async def upload_repository(
                 remaining_bytes -= len(content)
                 collected.append((item_name, content))
 
-            save_uploaded_files_safely(
+            await asyncio.to_thread(
+                save_uploaded_files_safely,
                 collected,
                 temp_dir,
-                max_bytes=settings.max_upload_bytes,
-                max_files=settings.max_upload_files,
+                settings.max_upload_bytes,
+                settings.max_upload_files,
             )
             default_name = "uploaded-files"
             source_uri = f"upload://files({len(collected)})"
@@ -377,22 +384,22 @@ async def upload_repository(
             source_uri=source_uri,
         )
     except UploadTooLargeError as exc:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        await asyncio.to_thread(_rmtree_ignore_errors, temp_dir)
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
         ) from exc
     except (UnsafeArchiveError, zipfile.BadZipFile, ValueError) as exc:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        await asyncio.to_thread(_rmtree_ignore_errors, temp_dir)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
     except HTTPException:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        await asyncio.to_thread(_rmtree_ignore_errors, temp_dir)
         raise
     except Exception:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+        await asyncio.to_thread(_rmtree_ignore_errors, temp_dir)
         raise
 
     background_tasks.add_task(

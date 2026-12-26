@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import io
 import stat
@@ -175,6 +176,31 @@ def _apply_sql(
                 "updated_at": "2026-12-26T00:00:00+00:00",
             }
         return []
+
+    if upper.startswith("UPDATE REPOSITORIES SET NAME = COALESCE("):
+        repo_id = params["id"]
+        existing = state.repositories.get(repo_id)
+        if existing is None:
+            return []
+        if params.get("name") is not None:
+            existing["name"] = params["name"]
+        if params.get("source_type") is not None:
+            existing["source_type"] = params["source_type"]
+        if params.get("source_uri") is not None:
+            existing["source_uri"] = params["source_uri"]
+        if params.get("branch") is not None:
+            existing["branch"] = params["branch"]
+        if params.get("commit_sha") is not None:
+            existing["commit_sha"] = params["commit_sha"]
+        existing["embedding_model"] = params["embedding_model"]
+        existing["embedding_dim"] = params["embedding_dim"]
+        existing["status"] = params["status"]
+        existing["error_message"] = None
+        return [(repo_id,)]
+
+    if upper.startswith("SELECT ID FROM REPOSITORIES WHERE ID = %S FOR UPDATE"):
+        (repo_id,) = params
+        return [(repo_id,)] if repo_id in state.repositories else []
 
     if upper.startswith("UPDATE REPOSITORIES SET STATUS = 'FAILED'"):
         error_message, repo_id = params
@@ -952,3 +978,160 @@ async def test_app_lifespan_wires_state_and_rejects_dim_mismatch():
     with pytest.raises(RuntimeError, match="EMBEDDING_DIM"):
         async with bad_app.router.lifespan_context(bad_app):
             pass
+
+
+async def test_deleted_repo_does_not_resurrect_during_background_ingestion(
+    tmp_path: Path, monkeypatch
+):
+    upload_dir = tmp_path / "upload_stage"
+    upload_dir.mkdir()
+    (upload_dir / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+
+    db = _FakeDatabase()
+    settings = Settings(_env_file=None, embedding_dim=4, local_repos_root=str(tmp_path))
+    embedder = _StubEmbeddingProvider(dim=4)
+    service = IngestionService(db=db, embedding_provider=embedder, settings=settings)
+
+    # Case 1: Deleted after 202 Accepted before run_directory_job executes.
+    deleted_dir_id = await service.create_repository(
+        name="Temp Upload",
+        source_type="upload",
+        source_uri="upload://temp.zip",
+    )
+    del db.state.repositories[deleted_dir_id]
+    await service.run_directory_job(
+        deleted_dir_id, upload_dir, [512], cleanup_dir=upload_dir
+    )
+    assert deleted_dir_id not in db.state.repositories
+    assert db.state.documents == {}
+    assert db.state.chunks == {}
+    assert db.state.corpus_stats == {}
+    assert embedder.calls == []
+    assert not upload_dir.exists()
+
+    # Case 2: Deleted before run_github_job starts -> skips clone, no resurrection.
+    clone_called = False
+
+    def _unexpected_clone(url: str, branch: str | None, dest: Path) -> str:
+        nonlocal clone_called
+        clone_called = True
+        return "abc"
+
+    monkeypatch.setattr("app.ingestion.service.clone_github_repo", _unexpected_clone)
+    deleted_gh_id = await service.create_repository(
+        name="Deleted GH",
+        source_type="github",
+        source_uri="https://github.com/org/deleted",
+    )
+    del db.state.repositories[deleted_gh_id]
+    await service.run_github_job(
+        deleted_gh_id, "https://github.com/org/deleted", "main", [512]
+    )
+    assert clone_called is False
+    assert deleted_gh_id not in db.state.repositories
+
+    # Case 3: Deleted while git clone is in flight -> ingest_directory aborts cleanly.
+    cloning_id = await service.create_repository(
+        name="Mid-Clone Delete",
+        source_type="github",
+        source_uri="https://github.com/org/mid-clone",
+    )
+
+    def _clone_and_delete(url: str, branch: str | None, dest: Path) -> str:
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        del db.state.repositories[cloning_id]
+        return "cafebabe"
+
+    monkeypatch.setattr("app.ingestion.service.clone_github_repo", _clone_and_delete)
+    await service.run_github_job(
+        cloning_id, "https://github.com/org/mid-clone", "main", [512]
+    )
+    assert cloning_id not in db.state.repositories
+    assert db.state.documents == {}
+    assert db.state.chunks == {}
+    assert db.state.corpus_stats == {}
+    assert embedder.calls == []
+
+    # Case 4: Deleted while embedding is running -> final tx lock check aborts cleanly.
+    class _DeletingEmbedder(_StubEmbeddingProvider):
+        def embed_documents(self, texts: list[str]) -> list[list[float]]:
+            db.state.repositories.pop(mid_embed_id, None)
+            return super().embed_documents(texts)
+
+    mid_dir = tmp_path / "mid_embed"
+    mid_dir.mkdir()
+    (mid_dir / "file.py").write_text("def f():\n    return 2\n", encoding="utf-8")
+    mid_embed_service = IngestionService(
+        db=db, embedding_provider=_DeletingEmbedder(dim=4), settings=settings
+    )
+    mid_embed_id = await mid_embed_service.create_repository(
+        name="Mid-Embed Delete",
+        source_type="upload",
+        source_uri="upload://mid.zip",
+    )
+    await mid_embed_service.run_directory_job(
+        mid_embed_id, mid_dir, [512], cleanup_dir=mid_dir
+    )
+    assert mid_embed_id not in db.state.repositories
+    assert db.state.documents == {}
+    assert db.state.chunks == {}
+    assert db.state.corpus_stats == {}
+    assert not mid_dir.exists()
+
+
+async def test_upload_offloads_archive_extraction_and_writes_to_thread(monkeypatch):
+    real_to_thread = asyncio.to_thread
+    thread_calls: list[str] = []
+
+    async def _spy_to_thread(func, *args, **kwargs):
+        thread_calls.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr("app.api.repos.asyncio.to_thread", _spy_to_thread)
+
+    db = _FakeDatabase()
+    settings = Settings(
+        _env_file=None,
+        embedding_dim=4,
+        max_upload_bytes=10_000,
+        max_upload_files=10,
+    )
+    app = create_app(
+        settings=settings,
+        db=db,
+        embedding_provider=_StubEmbeddingProvider(dim=4),
+        llm_provider=_StubLLMProvider(),
+    )
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client,
+    ):
+        valid_zip = _build_zip({"src/mod.py": "def ok():\n    return 1\n"})
+        zip_resp = await client.post(
+            "/api/repos/upload",
+            files={"archive": ("ok.zip", valid_zip, "application/zip")},
+        )
+        assert zip_resp.status_code == 202
+        assert "extract_zip_safely" in thread_calls
+
+        thread_calls.clear()
+        multi_resp = await client.post(
+            "/api/repos/upload",
+            files=[("files", ("src/a.py", b"x = 1\n", "text/plain"))],
+        )
+        assert multi_resp.status_code == 202
+        assert "save_uploaded_files_safely" in thread_calls
+
+        thread_calls.clear()
+        bad_zip = _build_zip({"../../evil.py": "print(1)"})
+        bad_resp = await client.post(
+            "/api/repos/upload",
+            files={"archive": ("evil.zip", bad_zip, "application/zip")},
+        )
+        assert bad_resp.status_code == 400
+        assert "extract_zip_safely" in thread_calls
+        assert "_rmtree_ignore_errors" in thread_calls

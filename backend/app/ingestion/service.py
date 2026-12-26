@@ -25,6 +25,10 @@ class _PreparedChunk:
     record: ChunkRecord
 
 
+def _rmtree_ignore_errors(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def _format_vector_literal(vector: list[float], expected_dim: int) -> str:
     if len(vector) != expected_dim:
         raise RuntimeError(
@@ -118,8 +122,46 @@ class IngestionService:
         source_uri: str | None,
         branch: str | None,
         commit_sha: str | None,
-    ) -> None:
+        create_if_missing: bool = True,
+    ) -> bool:
+        params = {
+            "id": repo_id,
+            "name": name,
+            "default_name": directory.name or str(repo_id),
+            "source_type": source_type,
+            "default_source_type": "local",
+            "source_uri": source_uri,
+            "default_source_uri": str(directory.resolve()),
+            "branch": branch,
+            "commit_sha": commit_sha,
+            "embedding_model": self._settings.embedding_model,
+            "embedding_dim": self._settings.embedding_dim,
+            "status": "indexing",
+            "error_message": None,
+        }
         async with self._db.pool.connection() as conn, conn.transaction():
+            if not create_if_missing:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        UPDATE repositories
+                        SET name = COALESCE(%(name)s, name),
+                            source_type = COALESCE(%(source_type)s, source_type),
+                            source_uri = COALESCE(%(source_uri)s, source_uri),
+                            branch = COALESCE(%(branch)s, branch),
+                            commit_sha = COALESCE(%(commit_sha)s, commit_sha),
+                            embedding_model = %(embedding_model)s,
+                            embedding_dim = %(embedding_dim)s,
+                            status = %(status)s,
+                            error_message = NULL,
+                            updated_at = now()
+                        WHERE id = %(id)s
+                        RETURNING id
+                        """,
+                        params,
+                    )
+                    return (await cur.fetchone()) is not None
+
             await conn.execute(
                 """
                 INSERT INTO repositories (
@@ -150,22 +192,9 @@ class IngestionService:
                     error_message = NULL,
                     updated_at = now()
                 """,
-                {
-                    "id": repo_id,
-                    "name": name,
-                    "default_name": directory.name or str(repo_id),
-                    "source_type": source_type,
-                    "default_source_type": "local",
-                    "source_uri": source_uri,
-                    "default_source_uri": str(directory.resolve()),
-                    "branch": branch,
-                    "commit_sha": commit_sha,
-                    "embedding_model": self._settings.embedding_model,
-                    "embedding_dim": self._settings.embedding_dim,
-                    "status": "indexing",
-                    "error_message": None,
-                },
+                params,
             )
+            return True
 
     async def _mark_failed(self, repo_id: UUID, message: str) -> None:
         truncated = message[:2000]
@@ -244,6 +273,7 @@ class IngestionService:
         branch: str | None = None,
         commit_sha: str | None = None,
         cleanup_dir: Path | None = None,
+        create_if_missing: bool = True,
     ) -> None:
         """Load, chunk, embed, and atomically replace repository data for repo_id."""
         try:
@@ -252,7 +282,7 @@ class IngestionService:
                 db_dim=self._settings.embedding_dim,
                 active_dim=self._embedding_provider.dimension,
             )
-            await self._mark_indexing(
+            exists = await self._mark_indexing(
                 repo_id,
                 directory,
                 name=name,
@@ -260,7 +290,11 @@ class IngestionService:
                 source_uri=source_uri,
                 branch=branch,
                 commit_sha=commit_sha,
+                create_if_missing=create_if_missing,
             )
+            if not exists:
+                logger.info("Skipping ingestion for deleted repository %s", repo_id)
+                return
 
             loaded_files = await asyncio.to_thread(load_local_directory, directory)
             doc_rows, prepared_chunks, stats_by_size = await asyncio.to_thread(
@@ -272,6 +306,18 @@ class IngestionService:
             embeddings = await asyncio.to_thread(self._embed_texts_batched, chunk_texts)
 
             async with self._db.pool.connection() as conn, conn.transaction():
+                async with conn.cursor() as lock_cur:
+                    await lock_cur.execute(
+                        "SELECT id FROM repositories WHERE id = %s FOR UPDATE",
+                        (repo_id,),
+                    )
+                    if (await lock_cur.fetchone()) is None:
+                        logger.info(
+                            "Repository %s was deleted during ingestion; aborting commit",
+                            repo_id,
+                        )
+                        return
+
                 await conn.execute(
                     "DELETE FROM corpus_stats WHERE repo_id = %s",
                     (repo_id,),
@@ -382,7 +428,7 @@ class IngestionService:
             raise
         finally:
             if cleanup_dir is not None:
-                shutil.rmtree(cleanup_dir, ignore_errors=True)
+                await asyncio.to_thread(_rmtree_ignore_errors, cleanup_dir)
 
     async def ingest_github(
         self,
@@ -390,11 +436,13 @@ class IngestionService:
         url: str,
         branch: str | None,
         chunk_sizes: list[int],
+        *,
+        create_if_missing: bool = False,
     ) -> None:
         """Clone a GitHub repository to temp storage, ingest it, and clean up the temp directory."""
-        clone_dir = Path(tempfile.mkdtemp(prefix="rag-git-"))
+        clone_dir = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix="rag-git-"))
         try:
-            await self._mark_indexing(
+            exists = await self._mark_indexing(
                 repo_id,
                 clone_dir,
                 name=None,
@@ -402,11 +450,16 @@ class IngestionService:
                 source_uri=url,
                 branch=branch,
                 commit_sha=None,
+                create_if_missing=create_if_missing,
             )
+            if not exists:
+                logger.info("Skipping GitHub clone for deleted repository %s", repo_id)
+                await asyncio.to_thread(_rmtree_ignore_errors, clone_dir)
+                return
             commit_sha = await asyncio.to_thread(clone_github_repo, url, branch, clone_dir)
         except Exception as exc:
             await self._mark_failed(repo_id, str(exc))
-            shutil.rmtree(clone_dir, ignore_errors=True)
+            await asyncio.to_thread(_rmtree_ignore_errors, clone_dir)
             raise
 
         await self.ingest_directory(
@@ -418,6 +471,7 @@ class IngestionService:
             branch=branch,
             commit_sha=commit_sha,
             cleanup_dir=clone_dir,
+            create_if_missing=False,
         )
 
     async def run_directory_job(
@@ -435,6 +489,7 @@ class IngestionService:
                 directory,
                 chunk_sizes,
                 cleanup_dir=cleanup_dir,
+                create_if_missing=False,
             )
         except Exception:
             logger.exception("Directory ingestion failed for repo %s", repo_id)
@@ -448,6 +503,12 @@ class IngestionService:
     ) -> None:
         """Background-task wrapper for GitHub repository ingestion."""
         try:
-            await self.ingest_github(repo_id, url, branch, chunk_sizes)
+            await self.ingest_github(
+                repo_id,
+                url,
+                branch,
+                chunk_sizes,
+                create_if_missing=False,
+            )
         except Exception:
             logger.exception("GitHub ingestion failed for repo %s", repo_id)

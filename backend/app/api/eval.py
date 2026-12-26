@@ -31,7 +31,7 @@ class EvalRunRequest(BaseModel):
     )
     judge_mode: JudgeMode = "deterministic"
     rrf_k: StrictInt = Field(default=60, ge=0)
-    top_k: StrictInt = Field(default=10, ge=1, le=50)
+    top_k: StrictInt = Field(default=10, ge=10, le=50)
     repo_id: UUID | None = None
     dataset_jsonl: str | None = None
     dataset_name: str | None = None

@@ -1,5 +1,7 @@
 import json
 import math
+import os
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -8,10 +10,17 @@ from typing import Any, Self
 from uuid import UUID, uuid4
 
 import httpx
+import psycopg
 import pytest
 
 from app.core.config import Settings
-from app.eval.__main__ import build_parser, parse_csv_ints, parse_csv_strategies
+from app.db.pool import Database
+from app.eval.__main__ import (
+    _run_cli,
+    build_parser,
+    parse_csv_ints,
+    parse_csv_strategies,
+)
 from app.eval.metrics import (
     BENCHMARK_END,
     BENCHMARK_START,
@@ -21,12 +30,23 @@ from app.eval.metrics import (
     render_benchmark_markdown,
     spans_overlap,
     update_readme_benchmarks,
+    validate_readme_markers,
 )
-from app.eval.runner import EvalRunner, load_dataset_jsonl, parse_dataset_jsonl_text
+from app.eval.runner import (
+    EvalRunner,
+    _write_artifacts_sync,
+    load_dataset_jsonl,
+    parse_dataset_jsonl_text,
+)
+from app.ingestion.service import IngestionService
 from app.main import create_app
 from app.providers.base import EmbeddingProvider, LLMProvider, RetrievedChunk
 from app.providers.llm import ExtractiveGroundedLLMProvider
+from app.retrieval.retriever import HybridRetriever
 
+TEST_DATABASE_URL = os.environ.get(
+    "TEST_DATABASE_URL", "postgresql://rag:rag@localhost:5432/rag"
+)
 EMBEDDING_DIM = 384
 
 
@@ -458,6 +478,34 @@ def test_update_readme_benchmarks_validates_markers(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="multiple"):
         update_readme_benchmarks(readme, "table")
+    with pytest.raises(ValueError, match="multiple"):
+        validate_readme_markers(readme)
+
+
+def test_atomic_write_cleans_up_temp_file_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    readme = tmp_path / "README.md"
+    original = f"# Title\n{BENCHMARK_START}\noriginal\n{BENCHMARK_END}\n"
+    readme.write_text(original, encoding="utf-8")
+
+    def _boom(src: Any, dst: Any) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("app.eval.metrics.os.replace", _boom)
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        update_readme_benchmarks(readme, "| 512 | hybrid_rrf | 0.95 |")
+
+    assert readme.read_text(encoding="utf-8") == original
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+    results_dir = tmp_path / "results"
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _write_artifacts_sync(results_dir, {"status": "completed"}, "| row |")
+    assert not (results_dir / "latest.json").exists()
+    assert not (results_dir / "benchmark.md").exists()
+    assert [p.name for p in results_dir.iterdir() if p.name.endswith(".tmp")] == []
 
 
 def test_parse_dataset_and_cli_flags(tmp_path: Path) -> None:
@@ -708,11 +756,13 @@ async def test_eval_runner_records_failure_when_readme_markers_missing(
 
     state = _FakeDBState()
     db = _FakeDatabase(state)
+    ingestion = _StubIngestionService(state)
+    retriever = _StubRetriever(lambda *args: ([], 1.0))
     runner = EvalRunner(
         db=db,  # type: ignore[arg-type]
         settings=Settings(embedding_dim=EMBEDDING_DIM),
-        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
-        retriever=_StubRetriever(lambda *args: ([], 1.0)),  # type: ignore[arg-type]
+        ingestion_service=ingestion,  # type: ignore[arg-type]
+        retriever=retriever,  # type: ignore[arg-type]
         llm_provider=_RecordingLLMProvider(),
         base_dir=tmp_path,
     )
@@ -724,6 +774,9 @@ async def test_eval_runner_records_failure_when_readme_markers_missing(
             update_readme=True,
         )
 
+    # Preflight marker validation fails fast before ingestion or retrieval.
+    assert ingestion.calls == []
+    assert retriever.calls == []
     assert len(state.eval_runs) == 1
     run = next(iter(state.eval_runs.values()))
     assert run["status"] == "failed"
@@ -798,6 +851,12 @@ async def test_eval_api_async_lifecycle_and_validation(tmp_path: Path) -> None:
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            bad_top_k = await client.post(
+                "/api/eval/run",
+                json={"top_k": 5},
+            )
+            assert bad_top_k.status_code == 422
+
             bad_size = await client.post(
                 "/api/eval/run",
                 json={"chunk_sizes": [0]},
@@ -863,3 +922,425 @@ async def test_eval_api_async_lifecycle_and_validation(tmp_path: Path) -> None:
 
             not_found = await client.get(f"/api/eval/runs/{uuid4()}")
             assert not_found.status_code == 404
+
+
+class _JudgeAwareLLMProvider(LLMProvider):
+    def __init__(self, *, answer: str, verdicts: list[str]) -> None:
+        self._answer = answer
+        self._verdicts = verdicts
+        self.calls: list[str] = []
+
+    @property
+    def name(self) -> str:
+        return "judge-aware-test-llm"
+
+    def generate(self, query: str, chunks: list[RetrievedChunk]) -> str:
+        self.calls.append(query)
+        if "Evaluate each numbered claim" in query:
+            return json.dumps({"verdicts": self._verdicts})
+        return self._answer
+
+
+class _DeterministicHashEmbeddingProvider(EmbeddingProvider):
+    """Fast local bag-of-words hashed unit-vector embeddings for Postgres tests."""
+
+    @property
+    def dimension(self) -> int:
+        return EMBEDDING_DIM
+
+    def _embed(self, text: str) -> list[float]:
+        vec = [0.0] * EMBEDDING_DIM
+        tokens = re.findall(r"[a-zA-Z0-9_]+", text.lower())
+        if not tokens:
+            vec[0] = 1.0
+            return vec
+        for token in tokens:
+            idx = (
+                sum(ord(ch) * (pos + 1) for pos, ch in enumerate(token))
+                % EMBEDDING_DIM
+            )
+            vec[idx] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec))
+        return [v / norm for v in vec]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [self._embed(text) for text in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed(text)
+
+
+def _can_connect_postgres() -> bool:
+    try:
+        with psycopg.connect(TEST_DATABASE_URL, connect_timeout=2):
+            return True
+    except psycopg.Error:
+        return False
+
+
+async def test_eval_runner_llm_judge_mode(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "eval" / "corpus"
+    corpus_dir.mkdir(parents=True)
+    (corpus_dir / "cache.py").write_text(
+        "def build_key(tenant_id):\n    return f'tf:{tenant_id}'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "eval" / "dataset.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "q01",
+                "question": "How is the key built?",
+                "expected_spans": [
+                    {"file_path": "cache.py", "start_line": 1, "end_line": 2}
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    state = _FakeDBState()
+    db = _FakeDatabase(state)
+    llm = _JudgeAwareLLMProvider(
+        answer=(
+            "The build_key function formats tenant keys [cache.py:L1-L2]. "
+            "It also rotates secrets every hour."
+        ),
+        verdicts=["SUPPORTED", "UNSUPPORTED"],
+    )
+    retriever = _StubRetriever(
+        lambda repo_id, q, s, k, cs, rrf_k: (
+            [
+                _make_chunk(
+                    chunk_id="c1",
+                    repo_id=str(repo_id),
+                    file_path="cache.py",
+                    start_line=1,
+                    end_line=2,
+                    content="def build_key(tenant_id):\n    return f'tf:{tenant_id}'",
+                    symbol_name="build_key",
+                )
+            ],
+            4.2,
+        )
+    )
+    runner = EvalRunner(
+        db=db,  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
+        retriever=retriever,  # type: ignore[arg-type]
+        llm_provider=llm,
+        base_dir=tmp_path,
+    )
+
+    result = await runner.run_sweep(
+        chunk_sizes=[256],
+        strategies=["hybrid_rrf"],
+        judge_mode="llm",
+        top_k=10,
+    )
+
+    assert len(llm.calls) == 2
+    assert "Evaluate each numbered claim" in llm.calls[1]
+    assert result["metadata"]["judge_mode"] == "llm"
+    per_query = result["per_query_results"][0]
+    assert per_query["judge_mode"] == "llm"
+    assert per_query["total_claims"] == 2
+    assert per_query["unsupported_claims"] == 1
+    assert math.isclose(per_query["hallucination_rate"], 0.5)
+    assert math.isclose(result["summary"][0]["hallucination_rate"], 0.5)
+
+
+async def test_eval_top_k_minimum_enforced_in_runner_and_cli(tmp_path: Path) -> None:
+    state = _FakeDBState()
+    db = _FakeDatabase(state)
+    runner = EvalRunner(
+        db=db,  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
+        retriever=_StubRetriever(lambda *args: ([], 1.0)),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match="top_k"):
+        await runner.run_sweep(
+            chunk_sizes=[256],
+            strategies=["bm25"],
+            top_k=9,
+            persist=False,
+        )
+
+    args = build_parser().parse_args(["--top-k", "5"])
+    with pytest.raises(ValueError, match="top_k"):
+        await _run_cli(args)
+
+
+async def test_ensure_corpus_repo_rejects_indexing_repo(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "eval" / "corpus"
+    corpus_dir.mkdir(parents=True)
+    (corpus_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    state = _FakeDBState()
+    repo_id = uuid4()
+    now = datetime.now(UTC)
+    state.repositories[repo_id] = {
+        "id": repo_id,
+        "name": "eval-corpus",
+        "source_type": "local",
+        "source_uri": str(corpus_dir.resolve()),
+        "embedding_model": "BAAI/bge-small-en-v1.5",
+        "embedding_dim": EMBEDDING_DIM,
+        "status": "indexing",
+        "created_at": now,
+        "updated_at": now,
+    }
+    ingestion = _StubIngestionService(state)
+    runner = EvalRunner(
+        db=_FakeDatabase(state),  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=ingestion,  # type: ignore[arg-type]
+        retriever=_StubRetriever(lambda *args: ([], 1.0)),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    with pytest.raises(RuntimeError, match="currently indexing"):
+        await runner.ensure_corpus_repo([256])
+    assert ingestion.calls == []
+
+
+async def test_eval_runner_aggregates_unrounded_floats(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "eval" / "corpus"
+    corpus_dir.mkdir(parents=True)
+    (corpus_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+    latencies = [10.001, 10.001, 10.001, 10.001, 10.0051]
+    rows = [
+        json.dumps(
+            {
+                "id": f"q0{idx}",
+                "question": f"query {idx}",
+                "expected_spans": [
+                    {"file_path": "a.py", "start_line": 1, "end_line": 1}
+                ],
+            }
+        )
+        for idx in range(len(latencies))
+    ]
+    (tmp_path / "eval" / "dataset.jsonl").write_text(
+        "\n".join(rows) + "\n", encoding="utf-8"
+    )
+
+    state = _FakeDBState()
+    call_idx = 0
+
+    def _handler(
+        repo_id: UUID,
+        query: str,
+        strategy: str,
+        top_k: int,
+        chunk_size: int,
+        rrf_k: int,
+    ) -> tuple[list[RetrievedChunk], float]:
+        nonlocal call_idx
+        ms = latencies[call_idx]
+        call_idx += 1
+        hit = _make_chunk(
+            chunk_id="hit",
+            repo_id=str(repo_id),
+            file_path="a.py",
+            start_line=1,
+            end_line=1,
+            content="x = 1",
+            symbol_name=None,
+        )
+        return [hit], ms
+
+    runner = EvalRunner(
+        db=_FakeDatabase(state),  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
+        retriever=_StubRetriever(_handler),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    result = await runner.run_sweep(
+        chunk_sizes=[256],
+        strategies=["bm25"],
+        persist=False,
+    )
+    summary_row = result["summary"][0]
+    # Pre-rounded values [10.0, 10.0, 10.0, 10.0, 10.01] would give p95=10.01;
+    # unrounded values give p95=10.00428 -> 10.0.
+    assert summary_row["latency_p95_ms"] == 10.0
+    assert result["per_query_results"][-1]["retrieval_ms"] == 10.01
+
+
+async def test_pg_eval_runs_lifecycle_and_mini_sweep(tmp_path: Path) -> None:
+    if not _can_connect_postgres():
+        pytest.skip(f"PostgreSQL unavailable at {TEST_DATABASE_URL}")
+
+    corpus_dir = tmp_path / "eval" / "corpus"
+    corpus_dir.mkdir(parents=True)
+    (corpus_dir / "billing.py").write_text(
+        "def calculate_invoice_total(subtotal_cents, tax_rate):\n"
+        "    return int(round(subtotal_cents * (1.0 + tax_rate)))\n",
+        encoding="utf-8",
+    )
+    (corpus_dir / "retries.py").write_text(
+        "def compute_retry_backoff_seconds(attempt_index):\n"
+        "    return min(60, 2 ** attempt_index)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "eval" / "dataset.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "id": "pg-q1",
+                        "question": "Where is calculate_invoice_total defined?",
+                        "category": "exact_symbol",
+                        "expected_spans": [
+                            {"file_path": "billing.py", "start_line": 1, "end_line": 2}
+                        ],
+                    }
+                ),
+                json.dumps(
+                    {
+                        "id": "pg-q2",
+                        "question": "How does compute_retry_backoff_seconds work?",
+                        "category": "exact_symbol",
+                        "expected_spans": [
+                            {"file_path": "retries.py", "start_line": 1, "end_line": 2}
+                        ],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        database_url=TEST_DATABASE_URL,
+        embedding_provider="local",
+        embedding_model="deterministic-hash-test",
+        embedding_dim=EMBEDDING_DIM,
+    )
+    db = Database(TEST_DATABASE_URL, min_size=1, max_size=4)
+    await db.open()
+    created_run_ids: list[UUID] = []
+    created_repo_ids: list[UUID] = []
+    try:
+        await db.init_schema(EMBEDDING_DIM)
+        await db.verify_embedding_dimension(EMBEDDING_DIM)
+
+        embedder = _DeterministicHashEmbeddingProvider()
+        llm = _RecordingLLMProvider()
+        ingestion = IngestionService(
+            db=db,
+            embedding_provider=embedder,
+            settings=settings,
+        )
+        retriever = HybridRetriever(db=db, embedding_provider=embedder)
+        runner = EvalRunner(
+            db=db,
+            settings=settings,
+            ingestion_service=ingestion,
+            retriever=retriever,
+            llm_provider=llm,
+            base_dir=tmp_path,
+        )
+
+        # 1. Exercise eval_runs insert/update/query directly.
+        manual_run_id = await runner.create_run_record(
+            repo_id=None,
+            dataset_name="manual-smoke.jsonl",
+            judge_mode="deterministic",
+            config={"chunk_sizes": [256], "strategies": ["bm25"]},
+            status="pending",
+        )
+        created_run_ids.append(manual_run_id)
+        await runner.mark_run_running(manual_run_id)
+
+        repo_id = await runner.ensure_corpus_repo([256])
+        created_repo_ids.append(repo_id)
+
+        await runner.mark_run_completed(
+            manual_run_id,
+            repo_id=repo_id,
+            summary={"rows": [], "metadata": {"note": "pg-test"}},
+            per_query_results=[{"query_id": "manual-q1"}],
+        )
+        async with db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT status, repo_id, summary, per_query_results, completed_at "
+                "FROM eval_runs WHERE id = %s",
+                (manual_run_id,),
+            )
+            row = await cur.fetchone()
+        assert row is not None
+        assert row[0] == "completed"
+        assert row[1] == repo_id
+        assert row[2]["metadata"]["note"] == "pg-test"
+        assert row[3] == [{"query_id": "manual-q1"}]
+        assert row[4] is not None
+
+        # 2. Exercise a real mini-sweep against PostgreSQL.
+        sweep_result = await runner.run_sweep(
+            chunk_sizes=[256],
+            strategies=["bm25", "vector", "hybrid_rrf"],
+            judge_mode="deterministic",
+            top_k=10,
+            persist=True,
+        )
+        sweep_run_id = UUID(sweep_result["run_id"])
+        created_run_ids.append(sweep_run_id)
+        sweep_repo_id = UUID(sweep_result["repo_id"])
+        if sweep_repo_id not in created_repo_ids:
+            created_repo_ids.append(sweep_repo_id)
+
+        assert sweep_repo_id == repo_id
+        assert sweep_result["status"] == "completed"
+        assert len(sweep_result["summary"]) == 3
+        for summary_row in sweep_result["summary"]:
+            assert summary_row["recall_at_5"] == 1.0
+            assert summary_row["recall_at_10"] == 1.0
+            assert summary_row["mrr_at_10"] == 1.0
+
+        # 3. Query persisted runs through the FastAPI eval endpoints.
+        app = create_app(
+            settings=settings,
+            db=db,
+            embedding_provider=embedder,
+            llm_provider=llm,
+            retriever=retriever,
+            eval_runner=runner,
+        )
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                runs_resp = await client.get("/api/eval/runs")
+                assert runs_resp.status_code == 200
+                run_ids = {item["id"] for item in runs_resp.json()}
+                assert str(manual_run_id) in run_ids
+                assert str(sweep_run_id) in run_ids
+
+                detail_resp = await client.get(f"/api/eval/runs/{sweep_run_id}")
+                assert detail_resp.status_code == 200
+                detail = detail_resp.json()
+                assert detail["status"] == "completed"
+                assert len(detail["per_query_results"]) == 6
+    finally:
+        async with (
+            await psycopg.AsyncConnection.connect(TEST_DATABASE_URL) as conn,
+            conn.transaction(),
+        ):
+            for rid in created_run_ids:
+                await conn.execute("DELETE FROM eval_runs WHERE id = %s", (rid,))
+            for rep_id in created_repo_ids:
+                await conn.execute("DELETE FROM repositories WHERE id = %s", (rep_id,))
+        await db.close()

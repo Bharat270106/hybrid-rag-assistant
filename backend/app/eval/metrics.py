@@ -1,3 +1,6 @@
+import os
+import stat
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -135,8 +138,37 @@ def render_benchmark_markdown(
     return "\n".join(lines)
 
 
-def update_readme_benchmarks(readme_path: Path, markdown_block: str) -> None:
-    """Replace content strictly between BENCHMARK_START and BENCHMARK_END markers."""
+def _atomic_write_text(target_path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via a same-directory temp file and os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if target_path.exists():
+        existing_mode = stat.S_IMODE(target_path.stat().st_mode)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_and_validate_readme_markers(readme_path: Path) -> tuple[str, int, int]:
+    """Read README.md and validate that exactly one ordered benchmark marker pair exists."""
     content = readme_path.read_text(encoding="utf-8")
 
     start_count = content.count(BENCHMARK_START)
@@ -156,9 +188,20 @@ def update_readme_benchmarks(readme_path: Path, markdown_block: str) -> None:
         raise ValueError(
             f"{BENCHMARK_END} appears before {BENCHMARK_START} in {readme_path}"
         )
+    return content, start_idx, end_idx
+
+
+def validate_readme_markers(readme_path: Path) -> None:
+    """Validate that readme_path exists and contains exactly one ordered marker pair."""
+    _read_and_validate_readme_markers(readme_path)
+
+
+def update_readme_benchmarks(readme_path: Path, markdown_block: str) -> None:
+    """Replace content strictly between BENCHMARK_START and BENCHMARK_END markers."""
+    content, start_idx, end_idx = _read_and_validate_readme_markers(readme_path)
 
     before = content[: start_idx + len(BENCHMARK_START)]
     after = content[end_idx:]
     body = markdown_block.strip()
     replacement = f"\n{body}\n" if body else "\n"
-    readme_path.write_text(f"{before}{replacement}{after}", encoding="utf-8")
+    _atomic_write_text(readme_path, f"{before}{replacement}{after}")

@@ -61,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--top-k",
         type=int,
         default=10,
-        help="Number of chunks to retrieve per query (default: 10).",
+        help="Number of chunks to retrieve per query (default: 10, minimum: 10).",
     )
     parser.add_argument(
         "--repo-id",
@@ -86,6 +86,8 @@ def build_parser() -> argparse.ArgumentParser:
 async def _run_cli(args: argparse.Namespace) -> dict:
     chunk_sizes = parse_csv_ints(args.chunk_sizes)
     strategies = parse_csv_strategies(args.strategies)
+    if args.top_k < 10:
+        raise ValueError(f"top_k must be >= 10, got {args.top_k!r}")
 
     settings = get_settings()
     embedding_provider = create_embedding_provider(settings)

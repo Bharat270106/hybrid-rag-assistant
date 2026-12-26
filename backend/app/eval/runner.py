@@ -9,12 +9,14 @@ from uuid import UUID, uuid4
 from app.core.config import Settings
 from app.db.pool import Database
 from app.eval.metrics import (
+    _atomic_write_text,
     compute_mrr_at_k,
     compute_recall_at_k,
     percentile_ms,
     render_benchmark_markdown,
     spans_overlap,
     update_readme_benchmarks,
+    validate_readme_markers,
 )
 from app.ingestion.service import IngestionService, normalize_chunk_sizes
 from app.providers.base import LLMProvider
@@ -143,13 +145,13 @@ def _write_artifacts_sync(
     markdown_block: str,
 ) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
-    (results_dir / "latest.json").write_text(
+    _atomic_write_text(
+        results_dir / "latest.json",
         json.dumps(latest_payload, indent=2) + "\n",
-        encoding="utf-8",
     )
-    (results_dir / "benchmark.md").write_text(
+    _atomic_write_text(
+        results_dir / "benchmark.md",
         markdown_block.strip() + "\n",
-        encoding="utf-8",
     )
 
 
@@ -301,6 +303,10 @@ class EvalRunner:
             if existing is not None:
                 repo_id = existing[0]
                 status = str(existing[1])
+                if status == "indexing":
+                    raise RuntimeError(
+                        "Corpus repository is currently indexing; retry shortly"
+                    )
                 embedding_model = str(existing[2])
                 embedding_dim = int(existing[3])
                 model_matches = (
@@ -390,8 +396,8 @@ class EvalRunner:
                 )
             if isinstance(rrf_k, bool) or not isinstance(rrf_k, int) or rrf_k < 0:
                 raise ValueError(f"rrf_k must be a non-negative integer, got {rrf_k!r}")
-            if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
-                raise ValueError(f"top_k must be a positive integer, got {top_k!r}")
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 10:
+                raise ValueError(f"top_k must be an integer >= 10, got {top_k!r}")
             if (
                 isinstance(context_top_k, bool)
                 or not isinstance(context_top_k, int)
@@ -428,6 +434,9 @@ class EvalRunner:
                     await self.mark_run_running(active_run_id, repo_id=repo_id)
                 tracked = True
 
+            if update_readme:
+                await asyncio.to_thread(validate_readme_markers, self.readme_path)
+
             if dataset_jsonl is not None:
                 dataset = parse_dataset_jsonl_text(
                     dataset_jsonl, source_label=resolved_dataset_name
@@ -448,7 +457,11 @@ class EvalRunner:
 
             for chunk_size in resolved_sizes:
                 for strategy in resolved_strategies:
-                    combo_records: list[dict[str, Any]] = []
+                    raw_recalls_5: list[float] = []
+                    raw_recalls_10: list[float] = []
+                    raw_mrrs_10: list[float] = []
+                    raw_latencies: list[float] = []
+                    raw_hallucinations: list[float] = []
                     for row in dataset:
                         chunks, retrieval_ms = await self._retriever.search(
                             repo_id=target_repo_id,
@@ -470,6 +483,7 @@ class EvalRunner:
                         recall_5 = compute_recall_at_k(hits, 5)
                         recall_10 = compute_recall_at_k(hits, 10)
                         mrr_10 = compute_mrr_at_k(hits, 10)
+                        raw_retrieval_ms = float(retrieval_ms)
 
                         context_chunks = chunks[:context_top_k]
                         answer = await asyncio.to_thread(
@@ -482,8 +496,8 @@ class EvalRunner:
                                 verify_grounding,
                                 answer,
                                 context_chunks,
-                                judge_mode,
-                                self._llm_provider,
+                                judge_mode=judge_mode,
+                                llm_provider=self._llm_provider,
                             )
                         else:
                             grounding = verify_grounding(
@@ -492,6 +506,13 @@ class EvalRunner:
                                 judge_mode=judge_mode,
                                 llm_provider=self._llm_provider,
                             )
+                        raw_hallucination_rate = float(grounding.hallucination_rate)
+
+                        raw_recalls_5.append(recall_5)
+                        raw_recalls_10.append(recall_10)
+                        raw_mrrs_10.append(mrr_10)
+                        raw_latencies.append(raw_retrieval_ms)
+                        raw_hallucinations.append(raw_hallucination_rate)
 
                         record = {
                             "query_id": row["id"],
@@ -502,7 +523,7 @@ class EvalRunner:
                             "recall_at_5": recall_5,
                             "recall_at_10": recall_10,
                             "mrr_at_10": round(mrr_10, 4),
-                            "retrieval_ms": round(float(retrieval_ms), 2),
+                            "retrieval_ms": round(raw_retrieval_ms, 2),
                             "hallucination_rate": grounding.hallucination_rate,
                             "judge_mode": grounding.judge_mode,
                             "total_claims": grounding.total_claims,
@@ -516,35 +537,21 @@ class EvalRunner:
                             ],
                             "answer": answer,
                         }
-                        combo_records.append(record)
                         per_query_results.append(record)
 
-                    n = len(combo_records)
-                    latencies = [item["retrieval_ms"] for item in combo_records]
+                    n = len(raw_recalls_5)
                     summary_rows.append(
                         {
                             "chunk_size": chunk_size,
                             "strategy": strategy,
                             "query_count": n,
-                            "recall_at_5": round(
-                                sum(item["recall_at_5"] for item in combo_records) / n,
-                                4,
-                            ),
-                            "recall_at_10": round(
-                                sum(item["recall_at_10"] for item in combo_records) / n,
-                                4,
-                            ),
-                            "mrr_at_10": round(
-                                sum(item["mrr_at_10"] for item in combo_records) / n,
-                                4,
-                            ),
-                            "latency_p50_ms": round(percentile_ms(latencies, 50.0), 2),
-                            "latency_p95_ms": round(percentile_ms(latencies, 95.0), 2),
+                            "recall_at_5": round(sum(raw_recalls_5) / n, 4),
+                            "recall_at_10": round(sum(raw_recalls_10) / n, 4),
+                            "mrr_at_10": round(sum(raw_mrrs_10) / n, 4),
+                            "latency_p50_ms": round(percentile_ms(raw_latencies, 50.0), 2),
+                            "latency_p95_ms": round(percentile_ms(raw_latencies, 95.0), 2),
                             "hallucination_rate": round(
-                                sum(
-                                    item["hallucination_rate"] for item in combo_records
-                                )
-                                / n,
+                                sum(raw_hallucinations) / n,
                                 4,
                             ),
                         }

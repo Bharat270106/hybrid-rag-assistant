@@ -113,8 +113,8 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
   const selectedRunStatus = selectedRun?.status;
 
   useEffect(() => {
+    setSelectedDetail(null);
     if (!selectedRunId || selectedRunStatus !== "completed") {
-      setSelectedDetail(null);
       return;
     }
     let cancelled = false;
@@ -183,16 +183,19 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
     }
   };
 
+  const currentDetail =
+    selectedDetail?.run_id === selectedRunId ? selectedDetail : null;
+
   const summaryRows = useMemo(
-    () => extractEvalRows(selectedDetail?.summary ?? selectedRun?.summary ?? null),
-    [selectedDetail, selectedRun]
+    () => extractEvalRows(currentDetail?.summary ?? selectedRun?.summary ?? null),
+    [currentDetail, selectedRun]
   );
   const metadata = useMemo(
-    () => extractEvalMetadata(selectedDetail?.summary ?? selectedRun?.summary ?? null),
-    [selectedDetail, selectedRun]
+    () => extractEvalMetadata(currentDetail?.summary ?? selectedRun?.summary ?? null),
+    [currentDetail, selectedRun]
   );
 
-  const perQueryResults = selectedDetail?.per_query_results ?? [];
+  const perQueryResults = currentDetail?.per_query_results ?? [];
 
   return (
     <div className="space-y-6">

@@ -579,4 +579,194 @@ describe("HybridRAG Frontend", () => {
     const table = await screen.findByTestId("eval-matrix-table");
     expect(within(table).getAllByTestId(/^eval-row-/)).toHaveLength(9);
   });
+
+  it("clears stale eval details immediately when switching runs before new detail resolves", async () => {
+    const user = userEvent.setup();
+    let resolveSecondDetail: ((value: Response) => void) | null = null;
+
+    const runOld = {
+      id: "run-old-1111",
+      run_id: "run-old-1111",
+      repo_id: "repo-1111",
+      dataset_name: "questions.jsonl",
+      judge_mode: "deterministic",
+      status: "completed",
+      error_message: null,
+      config: {},
+      summary: null,
+      created_at: "2026-12-26T10:00:00Z",
+      completed_at: "2026-12-26T10:01:00Z",
+    };
+    const runNew = {
+      id: "run-new-2222",
+      run_id: "run-new-2222",
+      repo_id: "repo-1111",
+      dataset_name: "questions-v2.jsonl",
+      judge_mode: "llm",
+      status: "completed",
+      error_message: null,
+      config: {},
+      summary: null,
+      created_at: "2026-12-26T10:05:00Z",
+      completed_at: "2026-12-26T10:06:00Z",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") {
+        return jsonResponse([runOld, runNew]);
+      }
+      if (url === "/api/eval/runs/run-old-1111" && method === "GET") {
+        return jsonResponse({
+          ...runOld,
+          summary: { rows: nineRowSummary, metadata: { query_count: 40 } },
+          per_query_results: [],
+        });
+      }
+      if (url === "/api/eval/runs/run-new-2222" && method === "GET") {
+        return await new Promise<Response>((resolve) => {
+          resolveSecondDetail = resolve;
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: /^eval benchmarks$/i }));
+    const oldTable = await screen.findByTestId("eval-matrix-table");
+    await waitFor(() => {
+      expect(within(oldTable).getAllByTestId(/^eval-row-/)).toHaveLength(9);
+    });
+    expect(within(oldTable).getByText("62.0%")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /run-new-/i }));
+
+    const pendingTable = screen.getByTestId("eval-matrix-table");
+    expect(within(pendingTable).queryAllByTestId(/^eval-row-/)).toHaveLength(0);
+    expect(within(pendingTable).queryByText("62.0%")).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSecondDetail?.(
+        jsonResponse({
+          ...runNew,
+          summary: {
+            rows: [
+              {
+                chunk_size: 512,
+                strategy: "hybrid_rrf",
+                recall_at_5: 0.91,
+                recall_at_10: 0.97,
+                mrr_at_10: 0.88,
+                latency_p50_ms: 11.2,
+                latency_p95_ms: 21.5,
+                hallucination_rate: 0.01,
+                query_count: 10,
+              },
+            ],
+            metadata: { query_count: 10 },
+          },
+          per_query_results: [],
+        })
+      );
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(within(screen.getByTestId("eval-matrix-table")).getAllByTestId(/^eval-row-/)).toHaveLength(1);
+    });
+    expect(within(screen.getByTestId("eval-matrix-table")).getByText("91.0%")).toBeInTheDocument();
+  });
+
+  it("ignores in-flight file fetch after closing SourceViewer and guards invalid RRF k input", async () => {
+    const user = userEvent.setup();
+    let resolveFileFetch: ((value: Response) => void) | null = null;
+    const queryBody: { value: Record<string, unknown> | null } = { value: null };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/query" && method === "POST") {
+        queryBody.value = JSON.parse(String(init?.body));
+        return jsonResponse({
+          answer: "Check [src/auth.py:L10-L20].",
+          citations: sampleChunks,
+          retrieval_ms: 5.0,
+          generation_ms: 10.0,
+          total_ms: 15.0,
+          hallucination_check: {
+            judge_mode: "deterministic",
+            total_claims: 1,
+            unsupported_claims: 0,
+            fabricated_citations: [],
+            hallucination_rate: 0,
+          },
+        });
+      }
+      if (url.startsWith("/api/repos/repo-1111/file?path=")) {
+        return await new Promise<Response>((resolve) => {
+          resolveFileFetch = resolve;
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    const rrfInput = await screen.findByLabelText(/rrf k/i);
+    fireEvent.change(rrfInput, { target: { value: "-" } });
+    expect(rrfInput).toHaveValue(0);
+
+    fireEvent.change(rrfInput, { target: { value: "-5" } });
+    expect(rrfInput).toHaveValue(0);
+
+    const queryBox = screen.getByPlaceholderText(/ask a question/i);
+    await user.type(queryBox, "Verify token");
+    await user.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(queryBody.value).not.toBeNull();
+    });
+    expect(queryBody.value?.rrf_k).toBe(0);
+
+    await user.click(await screen.findByRole("button", { name: "[src/auth.py:L10-L20]" }));
+
+    const viewer = screen.getByTestId("source-viewer");
+    expect(within(viewer).getByText(/loading source file/i)).toBeInTheDocument();
+
+    await user.click(within(viewer).getByRole("button", { name: /close source viewer/i }));
+    expect(within(viewer).getByText(/select a citation badge to inspect source/i)).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFileFetch?.(
+        jsonResponse({
+          repo_id: "repo-1111",
+          file_path: "src/auth.py",
+          language: "python",
+          line_count: 25,
+          content_hash: "hash-1",
+          raw_content: sampleFileLines,
+        })
+      );
+      await Promise.resolve();
+    });
+
+    expect(within(viewer).queryByText("src/auth.py")).not.toBeInTheDocument();
+    expect(within(viewer).getByText(/select a citation badge to inspect source/i)).toBeInTheDocument();
+  });
 });

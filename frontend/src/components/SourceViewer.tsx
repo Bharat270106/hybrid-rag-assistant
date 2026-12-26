@@ -82,7 +82,7 @@ export default function SourceViewer({
               {rangeLabel}
             </span>
           )}
-          {onClose && file && (
+          {onClose && (file || loading || error) && (
             <button
               type="button"
               onClick={onClose}

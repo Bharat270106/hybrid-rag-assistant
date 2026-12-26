@@ -106,6 +106,7 @@ export default function AskInspectPage({
   const [activeCitationKey, setActiveCitationKey] = useState<string | null>(null);
 
   const fileRequestSeqRef = useRef(0);
+  const queryRequestSeqRef = useRef(0);
 
   const availableChunkSizes = useMemo(() => {
     if (repoDetail && repoDetail.id === selectedRepoId && repoDetail.chunk_sizes.length > 0) {
@@ -183,6 +184,7 @@ export default function AskInspectPage({
     const trimmed = queryText.trim();
     if (!selectedRepoId || !trimmed || queryLoading) return;
 
+    const reqSeq = ++queryRequestSeqRef.current;
     setQueryLoading(true);
     setQueryError(null);
     setActiveCitationKey(null);
@@ -196,11 +198,15 @@ export default function AskInspectPage({
         rrf_k: rrfK,
         judge_mode: judgeMode,
       });
+      if (queryRequestSeqRef.current !== reqSeq) return;
       setResult(response);
     } catch (err) {
+      if (queryRequestSeqRef.current !== reqSeq) return;
       setQueryError(err instanceof Error ? err.message : "Query failed");
     } finally {
-      setQueryLoading(false);
+      if (queryRequestSeqRef.current === reqSeq) {
+        setQueryLoading(false);
+      }
     }
   };
 
@@ -235,8 +241,11 @@ export default function AskInspectPage({
               value={selectedRepoId}
               onChange={(event) => {
                 fileRequestSeqRef.current += 1;
+                queryRequestSeqRef.current += 1;
                 onSelectRepoId(event.target.value);
                 setResult(null);
+                setQueryError(null);
+                setQueryLoading(false);
                 setViewerFile(null);
                 setViewerError(null);
                 setViewerLoading(false);
@@ -375,9 +384,15 @@ export default function AskInspectPage({
               aria-label="RRF k"
               min={0}
               value={rrfK}
-              onChange={(event) =>
-                setRrfK(Math.max(0, Number.parseInt(event.target.value || "60", 10)))
-              }
+              onChange={(event) => {
+                const raw = event.target.value;
+                if (raw === "") {
+                  setRrfK(0);
+                  return;
+                }
+                const parsed = Number.parseInt(raw, 10);
+                setRrfK(Number.isFinite(parsed) ? Math.max(0, parsed) : 60);
+              }}
               title="RRF smoothing constant k"
               className="w-16 rounded-lg border border-slate-700 bg-slate-950 px-2 py-2.5 text-center font-mono text-xs text-slate-300 outline-none focus:border-emerald-500"
             />
@@ -589,7 +604,10 @@ export default function AskInspectPage({
             highlightStart={highlightStart}
             highlightEnd={highlightEnd}
             onClose={() => {
+              fileRequestSeqRef.current += 1;
               setViewerFile(null);
+              setViewerLoading(false);
+              setViewerError(null);
               setHighlightStart(null);
               setHighlightEnd(null);
               setActiveCitationKey(null);

@@ -4,6 +4,7 @@ import psycopg
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from app.api.query import router as query_router
 from app.api.repos import router as repos_router
 from app.core.config import Settings, get_settings
 from app.db.pool import Database, assert_schema_dimension_matches
@@ -11,6 +12,7 @@ from app.ingestion.service import IngestionService
 from app.providers.base import EmbeddingProvider, LLMProvider
 from app.providers.embeddings import create_embedding_provider
 from app.providers.llm import create_llm_provider
+from app.retrieval.retriever import HybridRetriever
 
 
 def create_app(
@@ -19,6 +21,7 @@ def create_app(
     embedding_provider: EmbeddingProvider | None = None,
     llm_provider: LLMProvider | None = None,
     ingestion_service: IngestionService | None = None,
+    retriever: HybridRetriever | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -39,12 +42,17 @@ def create_app(
             embedding_provider=resolved_embedding_provider,
             settings=resolved_settings,
         )
+        resolved_retriever = retriever or HybridRetriever(
+            db=resolved_db,
+            embedding_provider=resolved_embedding_provider,
+        )
 
         app.state.settings = resolved_settings
         app.state.db = resolved_db
         app.state.embedding_provider = resolved_embedding_provider
         app.state.llm_provider = resolved_llm_provider
         app.state.ingestion_service = resolved_ingestion_service
+        app.state.retriever = resolved_retriever
 
         await resolved_db.open()
         try:
@@ -62,6 +70,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.include_router(repos_router)
+    app.include_router(query_router)
 
     @app.get("/health")
     async def health():

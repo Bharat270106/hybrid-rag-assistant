@@ -184,6 +184,7 @@ class EvalRunner:
         self.dataset_path = dataset_path or (resolved_base / "eval" / "dataset.jsonl")
         self.results_dir = results_dir or (resolved_base / "eval" / "results")
         self.readme_path = readme_path or (resolved_base / "README.md")
+        self._corpus_lock = asyncio.Lock()
 
     async def create_run_record(
         self,
@@ -279,6 +280,23 @@ class EvalRunner:
         except Exception:
             logger.exception("Failed to record failed status for eval run %s", run_id)
 
+    async def _mark_repo_failed(self, repo_id: UUID, error_message: str) -> None:
+        truncated = error_message[:2000]
+        try:
+            async with self._db.pool.connection() as conn, conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE repositories
+                    SET status = 'failed',
+                        error_message = %s,
+                        updated_at = now()
+                    WHERE id = %s AND status = 'indexing'
+                    """,
+                    (truncated, repo_id),
+                )
+        except Exception:
+            logger.exception("Failed to record failed status for repo %s", repo_id)
+
     async def ensure_corpus_repo(self, chunk_sizes: list[int]) -> UUID:
         """Reuse an indexed eval/corpus repo when compatible, or ingest/re-index it."""
         if not self.corpus_dir.is_dir():
@@ -287,61 +305,118 @@ class EvalRunner:
             )
         corpus_uri = str(self.corpus_dir.resolve())
 
-        async with self._db.pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(
-                """
-                SELECT id, status, embedding_model, embedding_dim
-                FROM repositories
-                WHERE source_type = %s AND source_uri = %s
-                ORDER BY updated_at DESC, created_at DESC
-                LIMIT 1
-                """,
-                ("local", corpus_uri),
-            )
-            existing = await cur.fetchone()
-
-            if existing is not None:
-                repo_id = existing[0]
-                status = str(existing[1])
-                if status == "indexing":
-                    raise RuntimeError(
-                        "Corpus repository is currently indexing; retry shortly"
-                    )
-                embedding_model = str(existing[2])
-                embedding_dim = int(existing[3])
-                model_matches = (
-                    embedding_model == self._settings.embedding_model
-                    and embedding_dim == self._settings.embedding_dim
+        async with self._corpus_lock:
+            async with (
+                self._db.pool.connection() as conn,
+                conn.transaction(),
+                conn.cursor() as cur,
+            ):
+                await cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (f"eval-corpus:{corpus_uri}",),
                 )
-                if status == "ready" and model_matches:
+                await cur.execute(
+                    """
+                    SELECT id, status, embedding_model, embedding_dim
+                    FROM repositories
+                    WHERE source_type = %s AND source_uri = %s
+                    ORDER BY updated_at DESC, created_at DESC
+                    LIMIT 1
+                    FOR UPDATE
+                    """,
+                    ("local", corpus_uri),
+                )
+                existing = await cur.fetchone()
+
+                if existing is not None:
+                    repo_id = existing[0]
+                    status = str(existing[1])
+                    if status == "indexing":
+                        raise RuntimeError(
+                            "Corpus repository is currently indexing; retry shortly"
+                        )
+                    embedding_model = str(existing[2])
+                    embedding_dim = int(existing[3])
+                    model_matches = (
+                        embedding_model == self._settings.embedding_model
+                        and embedding_dim == self._settings.embedding_dim
+                    )
+                    if status == "ready" and model_matches:
+                        await cur.execute(
+                            """
+                            SELECT chunk_size_config
+                            FROM corpus_stats
+                            WHERE repo_id = %s
+                            """,
+                            (repo_id,),
+                        )
+                        indexed_sizes = {int(row[0]) for row in await cur.fetchall()}
+                        if set(chunk_sizes).issubset(indexed_sizes):
+                            return repo_id
+                        target_sizes = sorted(indexed_sizes | set(chunk_sizes))
+                        await cur.execute(
+                            """
+                            UPDATE repositories
+                            SET status = 'indexing',
+                                error_message = NULL,
+                                updated_at = now()
+                            WHERE id = %s
+                            """,
+                            (repo_id,),
+                        )
+                    else:
+                        target_sizes = list(chunk_sizes)
+                        await cur.execute(
+                            """
+                            UPDATE repositories
+                            SET status = 'indexing',
+                                embedding_model = %s,
+                                embedding_dim = %s,
+                                error_message = NULL,
+                                updated_at = now()
+                            WHERE id = %s
+                            """,
+                            (
+                                self._settings.embedding_model,
+                                self._settings.embedding_dim,
+                                repo_id,
+                            ),
+                        )
+                else:
+                    repo_id = uuid4()
+                    target_sizes = list(chunk_sizes)
                     await cur.execute(
                         """
-                        SELECT chunk_size_config
-                        FROM corpus_stats
-                        WHERE repo_id = %s
+                        INSERT INTO repositories (
+                            id, name, source_type, source_uri,
+                            embedding_model, embedding_dim, status
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, 'indexing')
                         """,
-                        (repo_id,),
+                        (
+                            repo_id,
+                            "eval-corpus",
+                            "local",
+                            corpus_uri,
+                            self._settings.embedding_model,
+                            self._settings.embedding_dim,
+                        ),
                     )
-                    indexed_sizes = {int(row[0]) for row in await cur.fetchall()}
-                    if set(chunk_sizes).issubset(indexed_sizes):
-                        return repo_id
-                    target_sizes = sorted(indexed_sizes | set(chunk_sizes))
-                else:
-                    target_sizes = list(chunk_sizes)
-            else:
-                repo_id = uuid4()
-                target_sizes = list(chunk_sizes)
 
-        await self._ingestion_service.ingest_directory(
-            repo_id,
-            self.corpus_dir,
-            target_sizes,
-            name="eval-corpus",
-            source_type="local",
-            source_uri=corpus_uri,
-            create_if_missing=True,
-        )
-        return repo_id
+            try:
+                await self._ingestion_service.ingest_directory(
+                    repo_id,
+                    self.corpus_dir,
+                    target_sizes,
+                    name="eval-corpus",
+                    source_type="local",
+                    source_uri=corpus_uri,
+                    create_if_missing=False,
+                )
+            except Exception as exc:
+                await self._mark_repo_failed(repo_id, str(exc))
+                raise
+            return repo_id
 
     async def _verify_target_repo_ready(self, repo_id: UUID) -> None:
         async with self._db.pool.connection() as conn, conn.cursor() as cur:

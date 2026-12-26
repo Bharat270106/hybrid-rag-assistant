@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import os
@@ -106,9 +107,11 @@ class _RecordingLLMProvider(LLMProvider):
 
 
 class _StubIngestionService:
-    def __init__(self, state: "_FakeDBState") -> None:
+    def __init__(self, state: "_FakeDBState", *, delay: float = 0.0) -> None:
         self._state = state
+        self._delay = delay
         self.calls: list[dict[str, Any]] = []
+        self.started = asyncio.Event()
 
     async def ingest_directory(
         self,
@@ -132,6 +135,9 @@ class _StubIngestionService:
                 "create_if_missing": create_if_missing,
             }
         )
+        self.started.set()
+        if self._delay > 0:
+            await asyncio.sleep(self._delay)
         now = datetime.now(UTC)
         self._state.repositories[repo_id] = {
             "id": repo_id,
@@ -202,6 +208,53 @@ class _FakeCursor:
             self._rows = [("0.7.4",)]
         elif "FROM PG_ATTRIBUTE" in norm:
             self._rows = [(f"vector({EMBEDDING_DIM})",)]
+        elif "PG_ADVISORY_XACT_LOCK" in norm:
+            self._rows = []
+        elif "INSERT INTO REPOSITORIES" in norm:
+            (
+                repo_id,
+                name,
+                source_type,
+                source_uri,
+                embedding_model,
+                embedding_dim,
+            ) = params
+            now = datetime.now(UTC)
+            self._state.repositories[repo_id] = {
+                "id": repo_id,
+                "name": name,
+                "source_type": source_type,
+                "source_uri": source_uri,
+                "embedding_model": embedding_model,
+                "embedding_dim": embedding_dim,
+                "status": "indexing",
+                "error_message": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+            self._rows = []
+        elif "UPDATE REPOSITORIES SET STATUS = 'INDEXING'" in norm:
+            now = datetime.now(UTC)
+            if len(params) == 3:
+                embedding_model, embedding_dim, repo_id = params
+                repo = self._state.repositories[repo_id]
+                repo["embedding_model"] = embedding_model
+                repo["embedding_dim"] = embedding_dim
+            else:
+                (repo_id,) = params
+                repo = self._state.repositories[repo_id]
+            repo["status"] = "indexing"
+            repo["error_message"] = None
+            repo["updated_at"] = now
+            self._rows = []
+        elif "UPDATE REPOSITORIES SET STATUS = 'FAILED'" in norm:
+            error_message, repo_id = params
+            repo = self._state.repositories.get(repo_id)
+            if repo is not None and repo["status"] == "indexing":
+                repo["status"] = "failed"
+                repo["error_message"] = error_message
+                repo["updated_at"] = datetime.now(UTC)
+            self._rows = []
         elif "FROM REPOSITORIES WHERE SOURCE_TYPE = %S AND SOURCE_URI = %S" in norm:
             source_type, source_uri = params
             matches = [
@@ -1108,6 +1161,66 @@ async def test_ensure_corpus_repo_rejects_indexing_repo(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="currently indexing"):
         await runner.ensure_corpus_repo([256])
     assert ingestion.calls == []
+
+
+async def test_ensure_corpus_repo_serializes_concurrent_calls(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "eval" / "corpus"
+    corpus_dir.mkdir(parents=True)
+    (corpus_dir / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+    state = _FakeDBState()
+    db = _FakeDatabase(state)
+    settings = Settings(embedding_dim=EMBEDDING_DIM)
+    ingestion = _StubIngestionService(state, delay=0.05)
+    runner = EvalRunner(
+        db=db,  # type: ignore[arg-type]
+        settings=settings,
+        ingestion_service=ingestion,  # type: ignore[arg-type]
+        retriever=_StubRetriever(lambda *args: ([], 1.0)),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    # Same-process concurrent calls serialize on _corpus_lock: only one ingestion runs.
+    repo_id_1, repo_id_2 = await asyncio.gather(
+        runner.ensure_corpus_repo([256]),
+        runner.ensure_corpus_repo([256]),
+    )
+    assert repo_id_1 == repo_id_2
+    assert len(ingestion.calls) == 1
+    assert ingestion.calls[0]["create_if_missing"] is False
+    assert len(state.repositories) == 1
+
+    # Cross-process simulation: a second EvalRunner sees the committed 'indexing'
+    # claim immediately while the first caller is mid-ingestion and fails fast.
+    state.repositories.clear()
+    state.corpus_sizes.clear()
+    ingestion_slow = _StubIngestionService(state, delay=0.05)
+    runner_a = EvalRunner(
+        db=db,  # type: ignore[arg-type]
+        settings=settings,
+        ingestion_service=ingestion_slow,  # type: ignore[arg-type]
+        retriever=_StubRetriever(lambda *args: ([], 1.0)),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+    ingestion_b = _StubIngestionService(state)
+    runner_b = EvalRunner(
+        db=db,  # type: ignore[arg-type]
+        settings=settings,
+        ingestion_service=ingestion_b,  # type: ignore[arg-type]
+        retriever=_StubRetriever(lambda *args: ([], 1.0)),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+    task_a = asyncio.create_task(runner_a.ensure_corpus_repo([256]))
+    await ingestion_slow.started.wait()
+    with pytest.raises(RuntimeError, match="currently indexing"):
+        await runner_b.ensure_corpus_repo([256])
+    repo_id_a = await task_a
+    assert len(ingestion_slow.calls) == 1
+    assert ingestion_b.calls == []
+    assert list(state.repositories) == [repo_id_a]
 
 
 async def test_eval_runner_aggregates_unrounded_floats(tmp_path: Path) -> None:

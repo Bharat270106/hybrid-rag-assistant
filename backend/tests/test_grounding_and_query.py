@@ -308,6 +308,79 @@ def test_verify_grounding_mixed_claims_headers_abstention_and_bare_citation():
     assert empty_chunks_claim.hallucination_rate == 1.0
 
 
+def test_verify_grounding_skips_fenced_code_blocks():
+    chunks = [_sample_chunk()]
+    answer = (
+        "The `verify` function validates `token` [app/auth.py:L10-L20].\n\n"
+        "```python\n"
+        "# Example usage\n"
+        "result = verify(user_token)\n"
+        "print(result)\n"
+        "```\n\n"
+        "~~~\n"
+        "another_example()\n"
+        "~~~\n"
+    )
+    res = verify_grounding(answer, chunks)
+    assert res.fabricated_citations == []
+    assert res.total_claims == 1
+    assert res.unsupported_claims == 0
+    assert res.hallucination_rate == 0.0
+
+    fenced_fab = (
+        "The `verify` function validates `token` [app/auth.py:L10-L20].\n"
+        "```python\n"
+        "# See [app/missing.py:L1-L5]\n"
+        "```\n"
+    )
+    fab_res = verify_grounding(fenced_fab, chunks)
+    assert fab_res.fabricated_citations == ["app/missing.py:L1-L5"]
+    assert fab_res.hallucination_rate > 0.0
+
+
+def test_verify_grounding_flags_fabricated_backticked_symbols_and_short_tokens():
+    chunks = [
+        _sample_chunk(
+            content="def verify(token): return 'valid' if token else 'none' # support 100",
+        )
+    ]
+
+    # Fabricated backticked symbol even with high prose overlap and valid citation
+    fake_sym = verify_grounding(
+        "The `fake_symbol` validates `token` in `verify` [app/auth.py:L10-L20].",
+        chunks,
+    )
+    assert fake_sym.fabricated_citations == []
+    assert fake_sym.total_claims == 1
+    assert fake_sym.unsupported_claims == 1
+    assert fake_sym.hallucination_rate == 1.0
+
+    # Prefix-sharing fabricated symbol (`verify_user` vs `verify`) must not pass
+    prefix_sym = verify_grounding(
+        "The `verify_user` function checks `token` [app/auth.py:L10-L20].",
+        chunks,
+    )
+    assert prefix_sym.unsupported_claims == 1
+    assert prefix_sym.hallucination_rate == 1.0
+
+    # Dotted fabricated attribute must not pass
+    dotted_sym = verify_grounding(
+        "Calls `verify.missing_attr` with `token` [app/auth.py:L10-L20].",
+        chunks,
+    )
+    assert dotted_sym.unsupported_claims == 1
+    assert dotted_sym.hallucination_rate == 1.0
+
+    # Short tokens ('id', 'no', 'up', '1') must not substring-match ('valid', 'none', 'support', '100')
+    short_tokens = verify_grounding(
+        "Uses id no up 1 [app/auth.py:L10-L20].",
+        chunks,
+    )
+    assert short_tokens.total_claims == 1
+    assert short_tokens.unsupported_claims == 1
+    assert short_tokens.hallucination_rate == 1.0
+
+
 def test_verify_grounding_llm_judge_mode_and_fallback():
     chunks = [_sample_chunk()]
     judge = _StubLLMProvider(

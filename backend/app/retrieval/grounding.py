@@ -20,8 +20,15 @@ _CITATION_RE = re.compile(
 _BULLET_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9_]+")
+_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_INLINE_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_BACKTICK_SYMBOL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*)(?:\([^()]*\))?$")
+_FILE_EXT_RE = re.compile(
+    r"\.(?:py|pyi|md|txt|json|ya?ml|toml|sql|tsx?|jsx?|mjs|cjs|sh|bash|css|scss|html|xml|ini|cfg|env|lock|rs|go|java|rb|php|c|cpp|h|hpp)$",
+    re.IGNORECASE,
+)
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-_CODE_FENCE_RE = re.compile(r"^```")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 _HORIZONTAL_RULE_RE = re.compile(r"^(?:[-*_]\s*){3,}$")
 
 _STOPWORDS = frozenset(
@@ -175,11 +182,27 @@ def _is_abstention(text: str) -> bool:
 
 def _split_claims(answer: str) -> list[str]:
     claims: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+
     for raw_line in answer.splitlines():
         line = raw_line.strip()
+        if fence_char is not None:
+            if len(line) >= fence_len and set(line) == {fence_char}:
+                fence_char = None
+                fence_len = 0
+            continue
+
+        fence_match = _FENCE_OPEN_RE.match(line)
+        if fence_match:
+            fence_token = fence_match.group(1)
+            fence_char = fence_token[0]
+            fence_len = len(fence_token)
+            continue
+
         if not line:
             continue
-        if _CODE_FENCE_RE.match(line) or _HORIZONTAL_RULE_RE.match(line):
+        if _HORIZONTAL_RULE_RE.match(line):
             continue
         if line.startswith("#"):
             continue
@@ -204,10 +227,40 @@ def _split_claims(answer: str) -> list[str]:
     return [claim for claim in claims if not _is_abstention(claim)]
 
 
-def _token_matches_chunk(
-    claim_tok: str, chunk_tokens: set[str], chunk_lower: str
+def _extract_backticked_symbols(claim_text: str) -> list[str]:
+    symbols: list[str] = []
+    for raw_span in _INLINE_BACKTICK_RE.findall(claim_text):
+        span = raw_span.strip()
+        if not span or _FILE_EXT_RE.search(span):
+            continue
+        sym_match = _BACKTICK_SYMBOL_RE.match(span)
+        if sym_match:
+            symbols.append(sym_match.group(1))
+    return list(dict.fromkeys(symbols))
+
+
+def _chunk_exact_identifiers(chunk: RetrievedChunk) -> set[str]:
+    corpus_text = f"{chunk.file_path}\n{chunk.symbol_name or ''}\n{chunk.content}"
+    return {ident.lower() for ident in _IDENT_RE.findall(corpus_text)}
+
+
+def _symbols_present_in_chunks(
+    symbols: list[str], target_chunks: list[RetrievedChunk]
 ) -> bool:
-    if claim_tok in chunk_tokens or claim_tok in chunk_lower:
+    if not symbols:
+        return True
+    identifiers: set[str] = set()
+    for chunk in target_chunks:
+        identifiers.update(_chunk_exact_identifiers(chunk))
+    for sym in symbols:
+        parts = [part.lower() for part in sym.split(".") if part]
+        if not parts or not all(part in identifiers for part in parts):
+            return False
+    return True
+
+
+def _token_matches_chunk(claim_tok: str, chunk_tokens: set[str]) -> bool:
+    if claim_tok in chunk_tokens:
         return True
     if len(claim_tok) >= 4:
         stem = claim_tok[:4]
@@ -221,14 +274,11 @@ def _chunk_overlap_score(
     if not claim_tokens:
         return 1.0
     corpus_text = f"{chunk.file_path}\n{chunk.symbol_name or ''}\n{chunk.content}"
-    chunk_lower = corpus_text.lower()
     chunk_tokens = set(_tokenize_meaningful(corpus_text, expand_compounds=True))
     if not chunk_tokens:
         return 0.0
     matched = sum(
-        1
-        for tok in claim_tokens
-        if _token_matches_chunk(tok, chunk_tokens, chunk_lower)
+        1 for tok in claim_tokens if _token_matches_chunk(tok, chunk_tokens)
     )
     return matched / len(claim_tokens)
 
@@ -244,6 +294,11 @@ def _evaluate_claim_deterministic(
         return False, False
 
     claim_text = _CITATION_RE.sub("", claim).strip()
+    backticked_symbols = _extract_backticked_symbols(claim_text)
+    target_chunks = cited_chunks if cited_chunks else chunks
+    if not _symbols_present_in_chunks(backticked_symbols, target_chunks):
+        return False, False
+
     claim_tokens = _tokenize_meaningful(claim_text)
     if not claim_tokens:
         return True, False

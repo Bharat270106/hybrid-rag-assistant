@@ -309,10 +309,12 @@ class _FakeCursor:
                 run["repo_id"] = repo_id
             self._rows = []
         elif "UPDATE EVAL_RUNS SET STATUS = 'COMPLETED'" in norm:
-            repo_id, summary_json, per_query_json, run_id = params
+            repo_id, judge_mode_val, summary_json, per_query_json, run_id = params
             run = self._state.eval_runs[run_id]
             run["status"] = "completed"
             run["repo_id"] = repo_id
+            if judge_mode_val is not None:
+                run["judge_mode"] = judge_mode_val
             run["summary"] = (
                 json.loads(summary_json)
                 if isinstance(summary_json, str)
@@ -881,6 +883,7 @@ async def test_eval_api_async_lifecycle_and_validation(tmp_path: Path) -> None:
         "id": pending_repo_id,
         "status": "indexing",
     }
+    state.corpus_sizes[ready_repo_id] = {512}
 
     db = _FakeDatabase(state)
     settings = Settings(embedding_dim=EMBEDDING_DIM)
@@ -964,6 +967,19 @@ async def test_eval_api_async_lifecycle_and_validation(tmp_path: Path) -> None:
             )
             assert indexing_repo.status_code == 409
 
+            missing_chunk_size = await client.post(
+                "/api/eval/run",
+                json={
+                    "repo_id": str(ready_repo_id),
+                    "chunk_sizes": [256, 512],
+                    "strategies": ["hybrid_rrf"],
+                    "dataset_jsonl": custom_dataset,
+                },
+            )
+            assert missing_chunk_size.status_code == 400
+            assert "256" in missing_chunk_size.json()["detail"]
+            assert "512" in missing_chunk_size.json()["detail"]
+
             accepted = await client.post(
                 "/api/eval/run",
                 json={
@@ -999,6 +1015,10 @@ async def test_eval_api_async_lifecycle_and_validation(tmp_path: Path) -> None:
 
             not_found = await client.get(f"/api/eval/runs/{uuid4()}")
             assert not_found.status_code == 404
+
+    # Ad-hoc API eval runs default write_artifacts=False and do not write canonical artifacts.
+    assert not (tmp_path / "eval" / "results" / "latest.json").exists()
+    assert not (tmp_path / "eval" / "results" / "benchmark.md").exists()
 
 
 class _JudgeAwareLLMProvider(LLMProvider):
@@ -1126,6 +1146,183 @@ async def test_eval_runner_llm_judge_mode(tmp_path: Path) -> None:
     assert per_query["unsupported_claims"] == 1
     assert math.isclose(per_query["hallucination_rate"], 0.5)
     assert math.isclose(result["summary"][0]["hallucination_rate"], 0.5)
+
+
+async def test_eval_runner_write_artifacts_false_preserves_existing_files(
+    tmp_path: Path,
+) -> None:
+    results_dir = tmp_path / "eval" / "results"
+    results_dir.mkdir(parents=True)
+    latest_json = results_dir / "latest.json"
+    benchmark_md = results_dir / "benchmark.md"
+    latest_json.write_text('{"canonical": true}\n', encoding="utf-8")
+    benchmark_md.write_text("# canonical benchmark\n", encoding="utf-8")
+
+    state = _FakeDBState()
+    repo_id = uuid4()
+    now = datetime.now(UTC)
+    state.repositories[repo_id] = {
+        "id": repo_id,
+        "name": "custom-repo",
+        "source_type": "local",
+        "source_uri": str(tmp_path),
+        "embedding_model": "BAAI/bge-small-en-v1.5",
+        "embedding_dim": EMBEDDING_DIM,
+        "status": "ready",
+        "created_at": now,
+        "updated_at": now,
+    }
+    state.corpus_sizes[repo_id] = {512}
+
+    custom_dataset = json.dumps(
+        {
+            "id": "q01",
+            "question": "Where is build_job_cache_key?",
+            "expected_spans": [{"file_path": "app.py", "start_line": 1, "end_line": 5}],
+        }
+    )
+    runner = EvalRunner(
+        db=_FakeDatabase(state),  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
+        retriever=_StubRetriever(
+            lambda rid, *args: (
+                [
+                    _make_chunk(
+                        chunk_id="c1",
+                        repo_id=str(rid),
+                        file_path="app.py",
+                        start_line=1,
+                        end_line=5,
+                    )
+                ],
+                2.0,
+            )
+        ),  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    result = await runner.run_sweep(
+        repo_id=repo_id,
+        chunk_sizes=[512],
+        strategies=["hybrid_rrf"],
+        dataset_jsonl=custom_dataset,
+        write_artifacts=False,
+    )
+    assert result["status"] == "completed"
+    assert latest_json.read_text(encoding="utf-8") == '{"canonical": true}\n'
+    assert benchmark_md.read_text(encoding="utf-8") == "# canonical benchmark\n"
+
+
+async def test_eval_runner_validates_explicit_repo_chunk_sizes(tmp_path: Path) -> None:
+    state = _FakeDBState()
+    repo_id = uuid4()
+    now = datetime.now(UTC)
+    state.repositories[repo_id] = {
+        "id": repo_id,
+        "name": "single-size-repo",
+        "source_type": "local",
+        "source_uri": str(tmp_path),
+        "embedding_model": "BAAI/bge-small-en-v1.5",
+        "embedding_dim": EMBEDDING_DIM,
+        "status": "ready",
+        "created_at": now,
+        "updated_at": now,
+    }
+    state.corpus_sizes[repo_id] = {512}
+    custom_dataset = json.dumps(
+        {
+            "id": "q01",
+            "question": "Where is build_job_cache_key?",
+            "expected_spans": [{"file_path": "app.py", "start_line": 1, "end_line": 5}],
+        }
+    )
+    retriever = _StubRetriever(lambda *args: ([], 1.0))
+    runner = EvalRunner(
+        db=_FakeDatabase(state),  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
+        retriever=retriever,  # type: ignore[arg-type]
+        llm_provider=_RecordingLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    with pytest.raises(ValueError, match=r"\[256\].*\[512\]"):
+        await runner.run_sweep(
+            repo_id=repo_id,
+            chunk_sizes=[256, 512],
+            strategies=["bm25"],
+            dataset_jsonl=custom_dataset,
+            write_artifacts=False,
+        )
+    assert retriever.calls == []
+    run = next(iter(state.eval_runs.values()))
+    assert run["status"] == "failed"
+    assert "256" in (run["error_message"] or "")
+    assert "512" in (run["error_message"] or "")
+
+
+async def test_eval_runner_effective_judge_mode_falls_back_to_deterministic(
+    tmp_path: Path,
+) -> None:
+    corpus_dir = tmp_path / "eval" / "corpus"
+    corpus_dir.mkdir(parents=True)
+    (corpus_dir / "cache.py").write_text(
+        "def build_key(tenant_id):\n    return f'tf:{tenant_id}'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "eval" / "dataset.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "q01",
+                "question": "How is the key built?",
+                "expected_spans": [
+                    {"file_path": "cache.py", "start_line": 1, "end_line": 2}
+                ],
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    state = _FakeDBState()
+    retriever = _StubRetriever(
+        lambda repo_id, *args: (
+            [
+                _make_chunk(
+                    chunk_id="c1",
+                    repo_id=str(repo_id),
+                    file_path="cache.py",
+                    start_line=1,
+                    end_line=2,
+                    content="def build_key(tenant_id):\n    return f'tf:{tenant_id}'",
+                    symbol_name="build_key",
+                )
+            ],
+            3.0,
+        )
+    )
+    runner = EvalRunner(
+        db=_FakeDatabase(state),  # type: ignore[arg-type]
+        settings=Settings(embedding_dim=EMBEDDING_DIM),
+        ingestion_service=_StubIngestionService(state),  # type: ignore[arg-type]
+        retriever=retriever,  # type: ignore[arg-type]
+        llm_provider=ExtractiveGroundedLLMProvider(),
+        base_dir=tmp_path,
+    )
+
+    result = await runner.run_sweep(
+        chunk_sizes=[256],
+        strategies=["hybrid_rrf"],
+        judge_mode="llm",
+        write_artifacts=False,
+    )
+    assert result["metadata"]["judge_mode"] == "deterministic"
+    assert result["metadata"]["requested_judge_mode"] == "llm"
+    assert result["per_query_results"][0]["judge_mode"] == "deterministic"
+    stored_run = state.eval_runs[UUID(result["run_id"])]
+    assert stored_run["judge_mode"] == "deterministic"
 
 
 async def test_eval_top_k_minimum_enforced_in_runner_and_cli(tmp_path: Path) -> None:

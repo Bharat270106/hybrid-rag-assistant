@@ -456,6 +456,19 @@ def test_verify_grounding_llm_judge_mode_and_fallback():
     assert fallback_error.judge_mode == "deterministic"
     assert fallback_error.hallucination_rate == 0.0
 
+    # Empty claims (e.g., abstention or blank answer) skip LLM judge call and report deterministic.
+    unused_judge = _StubLLMProvider(response=json.dumps({"verdicts": []}))
+    empty_claims_res = verify_grounding(
+        "No relevant context chunks were retrieved to answer this question.",
+        chunks,
+        judge_mode="llm",
+        llm_provider=unused_judge,
+    )
+    assert empty_claims_res.judge_mode == "deterministic"
+    assert empty_claims_res.total_claims == 0
+    assert empty_claims_res.hallucination_rate == 0.0
+    assert unused_judge.calls == []
+
     with pytest.raises(ValueError, match="judge_mode"):
         verify_grounding("ok", chunks, judge_mode="invalid")  # type: ignore[arg-type]
 

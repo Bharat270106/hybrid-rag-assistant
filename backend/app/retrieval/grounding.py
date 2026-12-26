@@ -413,8 +413,6 @@ def verify_grounding(
                         llm_verdicts, claim_has_fabricated, strict=True
                     )
                 ]
-        else:
-            effective_mode = "llm"
 
     total_claims = len(claims)
     unsupported_claims = sum(1 for supported in claim_results if not supported)

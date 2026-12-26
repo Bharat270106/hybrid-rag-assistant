@@ -153,7 +153,7 @@ async def test_health_endpoint_reports_ok_with_mocked_db():
             assert body["pgvector"] == "0.7.4"
             assert body["embedding_provider"] == "fastembed"
             assert body["embedding_dim"] == 384
-            assert body["llm_provider"] == "auto"
+            assert body["llm_provider"] == "extractive"
 
     assert fake_db.closed is True
 

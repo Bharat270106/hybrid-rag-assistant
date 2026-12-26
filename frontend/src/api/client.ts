@@ -214,35 +214,66 @@ export function extractEvalMetadata(
   return summary.metadata ?? null;
 }
 
+function extractErrorDetail(data: unknown, status: number): string {
+  if (data && typeof data === "object") {
+    const record = data as { detail?: unknown; error?: unknown };
+    if (typeof record.detail === "string" && record.detail.trim()) {
+      return record.detail;
+    }
+    if (Array.isArray(record.detail)) {
+      return record.detail
+        .map((item) =>
+          typeof item === "object" && item !== null && "msg" in item
+            ? String((item as { msg: unknown }).msg)
+            : JSON.stringify(item)
+        )
+        .join("; ");
+    }
+    if (typeof record.error === "string" && record.error.trim()) {
+      return record.error;
+    }
+  }
+  return `Request failed with status ${status}`;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   if (!response.ok) {
-    let detail = `Request failed with status ${response.status}`;
+    let data: unknown = null;
     try {
-      const data = (await response.json()) as { detail?: unknown; error?: unknown };
-      if (typeof data.detail === "string" && data.detail.trim()) {
-        detail = data.detail;
-      } else if (Array.isArray(data.detail)) {
-        detail = data.detail
-          .map((item) =>
-            typeof item === "object" && item !== null && "msg" in item
-              ? String((item as { msg: unknown }).msg)
-              : JSON.stringify(item)
-          )
-          .join("; ");
-      } else if (typeof data.error === "string" && data.error.trim()) {
-        detail = data.error;
-      }
+      data = await response.json();
     } catch {
       // Response body was not JSON; retain default message.
     }
-    throw new ApiError(detail, response.status);
+    throw new ApiError(extractErrorDetail(data, response.status), response.status);
   }
   return (await response.json()) as T;
 }
 
 export async function fetchHealth(): Promise<HealthResponse> {
-  return requestJson<HealthResponse>("/health", { method: "GET" });
+  const response = await fetch("/health", { method: "GET" });
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (
+    (response.ok || response.status === 503) &&
+    data &&
+    typeof data === "object" &&
+    "status" in data &&
+    typeof (data as { status?: unknown }).status === "string" &&
+    (data as { status: string }).status.trim()
+  ) {
+    return data as HealthResponse;
+  }
+
+  if (!response.ok) {
+    throw new ApiError(extractErrorDetail(data, response.status), response.status);
+  }
+  throw new ApiError("Invalid health response payload", response.status);
 }
 
 export async function listRepos(): Promise<RepositorySummary[]> {

@@ -36,6 +36,7 @@ class EvalRunRequest(BaseModel):
     dataset_jsonl: str | None = None
     dataset_name: str | None = None
     update_readme: bool = False
+    write_artifacts: bool = False
 
 
 class EvalRunAcceptedResponse(BaseModel):
@@ -147,16 +148,35 @@ async def trigger_eval_run(
                 (payload.repo_id,),
             )
             row = await cur.fetchone()
-        if row is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Repository not found: {payload.repo_id}",
+            if row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Repository not found: {payload.repo_id}",
+                )
+            repo_status = str(row[0])
+            if repo_status != "ready":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Repository {payload.repo_id} is not ready (status: {repo_status})",
+                )
+            await cur.execute(
+                """
+                SELECT chunk_size_config
+                FROM corpus_stats
+                WHERE repo_id = %s
+                ORDER BY chunk_size_config
+                """,
+                (payload.repo_id,),
             )
-        repo_status = str(row[0])
-        if repo_status != "ready":
+            indexed_sizes = sorted({int(item[0]) for item in await cur.fetchall()})
+        missing_sizes = [size for size in chunk_sizes if size not in indexed_sizes]
+        if missing_sizes:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Repository {payload.repo_id} is not ready (status: {repo_status})",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Repository {payload.repo_id} is missing requested chunk_sizes "
+                    f"{missing_sizes}; indexed chunk_sizes: {indexed_sizes}"
+                ),
             )
 
     config = {
@@ -186,6 +206,7 @@ async def trigger_eval_run(
         dataset_jsonl=payload.dataset_jsonl,
         dataset_name=dataset_name,
         update_readme=payload.update_readme,
+        write_artifacts=payload.write_artifacts,
     )
     run_id_str = str(run_id)
     return EvalRunAcceptedResponse(

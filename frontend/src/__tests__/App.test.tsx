@@ -769,4 +769,103 @@ describe("HybridRAG Frontend", () => {
     expect(within(viewer).queryByText("src/auth.py")).not.toBeInTheDocument();
     expect(within(viewer).getByText(/select a citation badge to inspect source/i)).toBeInTheDocument();
   });
+
+  it("renders amber degraded health badge on HTTP 503 instead of backend offline", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") {
+        return jsonResponse(
+          {
+            status: "degraded",
+            database: "ok",
+            pgvector: null,
+            embedding_provider: "fastembed",
+            embedding_model: "BAAI/bge-small-en-v1.5",
+            embedding_dim: 384,
+            llm_provider: "extractive",
+            detail: "pgvector extension is not installed",
+          },
+          503
+        );
+      }
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    const healthBadge = await screen.findByRole("button", {
+      name: /degraded · pgvector missing · extractive/i,
+    });
+    expect(healthBadge).toBeInTheDocument();
+    expect(healthBadge.className).toContain("amber");
+    expect(screen.queryByText(/backend offline/i)).not.toBeInTheDocument();
+  });
+
+  it("EvalBenchmarksPage constrains chunk size checkboxes to indexed sizes for custom target repos", async () => {
+    const user = userEvent.setup();
+    const runPayloadCaptured: { body: Record<string, unknown> | null } = { body: null };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") return jsonResponse([]);
+      if (url === "/api/eval/run" && method === "POST") {
+        runPayloadCaptured.body = JSON.parse(String(init?.body));
+        return jsonResponse(
+          {
+            run_id: "run-custom-1",
+            id: "run-custom-1",
+            status: "pending",
+            repo_id: "repo-1111",
+            dataset_name: "dataset.jsonl",
+            judge_mode: "deterministic",
+            config: runPayloadCaptured.body,
+          },
+          202
+        );
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    await user.click(screen.getByRole("button", { name: /^eval benchmarks$/i }));
+    const repoSelect = await screen.findByLabelText(/target corpus/i);
+    await user.selectOptions(repoSelect, "repo-1111");
+
+    await waitFor(() => {
+      expect(screen.getByText(/indexed: 512/i)).toBeInTheDocument();
+    });
+
+    const box256 = screen.getByRole("checkbox", { name: "256" });
+    const box512 = screen.getByRole("checkbox", { name: "512" });
+    const box1024 = screen.getByRole("checkbox", { name: "1024" });
+    expect(box256).toBeDisabled();
+    expect(box256).not.toBeChecked();
+    expect(box512).toBeEnabled();
+    expect(box512).toBeChecked();
+    expect(box1024).toBeDisabled();
+    expect(box1024).not.toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: /run benchmark/i }));
+    await waitFor(() => {
+      expect(runPayloadCaptured.body).not.toBeNull();
+    });
+    expect(runPayloadCaptured.body).toMatchObject({
+      repo_id: "repo-1111",
+      chunk_sizes: [512],
+    });
+  });
 });

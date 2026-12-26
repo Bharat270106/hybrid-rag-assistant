@@ -12,6 +12,7 @@ import {
   extractEvalMetadata,
   extractEvalRows,
   getEvalRun,
+  getRepo,
   listEvalRuns,
   triggerEvalRun,
   type EvalRunDetailResponse,
@@ -60,6 +61,9 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
   const [showPerQuery, setShowPerQuery] = useState(false);
 
   const [targetRepoId, setTargetRepoId] = useState<string>("");
+  const [repoChunkSizes, setRepoChunkSizes] = useState<number[] | null>(null);
+  const [loadingRepoSizes, setLoadingRepoSizes] = useState(false);
+  const [repoSizesError, setRepoSizesError] = useState<string | null>(null);
   const [chunkSizes, setChunkSizes] = useState<number[]>([256, 512, 1024]);
   const [strategies, setStrategies] = useState<RetrievalStrategy[]>([
     "bm25",
@@ -130,7 +134,60 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
     };
   }, [selectedRunId, selectedRunStatus]);
 
+  useEffect(() => {
+    if (!targetRepoId) {
+      setRepoChunkSizes(null);
+      setLoadingRepoSizes(false);
+      setRepoSizesError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRepoSizes(true);
+    setRepoSizesError(null);
+    setRepoChunkSizes(null);
+    getRepo(targetRepoId)
+      .then((detail) => {
+        if (cancelled) return;
+        const indexed = Array.from(new Set(detail.chunk_sizes)).sort((a, b) => a - b);
+        setRepoChunkSizes(indexed);
+        setChunkSizes((prev) => {
+          const valid = prev.filter((size) => indexed.includes(size));
+          return valid.length > 0 ? valid : indexed;
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setRepoChunkSizes(null);
+        setRepoSizesError(
+          err instanceof Error ? err.message : "Failed to load repository chunk sizes"
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRepoSizes(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetRepoId]);
+
+  const chunkSizeOptions = useMemo(() => {
+    if (!repoChunkSizes) return CHUNK_SIZE_OPTIONS;
+    return Array.from(new Set([...CHUNK_SIZE_OPTIONS, ...repoChunkSizes])).sort(
+      (a, b) => a - b
+    );
+  }, [repoChunkSizes]);
+
+  const handleTargetRepoChange = (nextRepoId: string) => {
+    setTargetRepoId(nextRepoId);
+    if (!nextRepoId) {
+      setRepoChunkSizes(null);
+      setRepoSizesError(null);
+      setChunkSizes(CHUNK_SIZE_OPTIONS);
+    }
+  };
+
   const toggleChunkSize = (size: number) => {
+    if (repoChunkSizes !== null && !repoChunkSizes.includes(size)) return;
     setChunkSizes((prev) => {
       if (prev.includes(size)) {
         return prev.length > 1 ? prev.filter((item) => item !== size) : prev;
@@ -224,7 +281,13 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
             </button>
             <button
               type="button"
-              disabled={triggering}
+              disabled={
+                triggering ||
+                loadingRepoSizes ||
+                chunkSizes.length === 0 ||
+                (repoChunkSizes !== null &&
+                  !chunkSizes.every((size) => repoChunkSizes.includes(size)))
+              }
               onClick={() => void handleTriggerRun()}
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
             >
@@ -249,7 +312,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
             <select
               id="eval-repo-select"
               value={targetRepoId}
-              onChange={(event) => setTargetRepoId(event.target.value)}
+              onChange={(event) => handleTargetRepoChange(event.target.value)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
             >
               <option value="">Default eval corpus (40 Q&amp;A)</option>
@@ -266,25 +329,49 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
               Chunk Sizes
             </span>
             <div className="flex flex-wrap gap-1.5">
-              {CHUNK_SIZE_OPTIONS.map((size) => (
-                <label
-                  key={size}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition ${
-                    chunkSizes.includes(size)
-                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                      : "border-slate-700 bg-slate-950 text-slate-400"
-                  }`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={chunkSizes.includes(size)}
-                    onChange={() => toggleChunkSize(size)}
-                    className="accent-emerald-500"
-                  />
-                  {size}
-                </label>
-              ))}
+              {chunkSizeOptions.map((size) => {
+                const isIndexed =
+                  repoChunkSizes === null || repoChunkSizes.includes(size);
+                const isChecked = isIndexed && chunkSizes.includes(size);
+                return (
+                  <label
+                    key={size}
+                    className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition ${
+                      !isIndexed
+                        ? "cursor-not-allowed border-slate-800 bg-slate-950/50 text-slate-600 opacity-60"
+                        : isChecked
+                          ? "cursor-pointer border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : "cursor-pointer border-slate-700 bg-slate-950 text-slate-400"
+                    }`}
+                    title={
+                      !isIndexed
+                        ? `Chunk size ${size} is not indexed for this repository`
+                        : undefined
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      disabled={!isIndexed || loadingRepoSizes}
+                      onChange={() => toggleChunkSize(size)}
+                      className="accent-emerald-500"
+                    />
+                    {size}
+                  </label>
+                );
+              })}
             </div>
+            {targetRepoId && (
+              <p className="mt-1 font-mono text-[10px] text-slate-500">
+                {loadingRepoSizes
+                  ? "Loading indexed sizes…"
+                  : repoSizesError
+                    ? repoSizesError
+                    : repoChunkSizes && repoChunkSizes.length > 0
+                      ? `Indexed: ${repoChunkSizes.join(", ")}`
+                      : "No indexed chunk sizes"}
+              </p>
+            )}
           </div>
 
           <div className="md:col-span-3">

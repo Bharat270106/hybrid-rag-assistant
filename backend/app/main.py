@@ -88,11 +88,12 @@ def create_app(
     async def health():
         active_settings: Settings = app.state.settings
         active_db: Database = app.state.db
+        active_llm_provider: LLMProvider = app.state.llm_provider
         base_payload = {
             "embedding_provider": active_settings.embedding_provider,
             "embedding_model": active_settings.embedding_model,
             "embedding_dim": active_settings.embedding_dim,
-            "llm_provider": active_settings.llm_provider,
+            "llm_provider": active_llm_provider.name,
         }
         try:
             async with active_db.pool.connection() as conn, conn.cursor() as cur:

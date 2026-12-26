@@ -684,6 +684,7 @@ async def test_ingestion_service_atomic_replace_and_failure_preserves_data(
         "ON CONFLICT (repo_id, chunk_size_config) DO UPDATE" in sql
         for sql in db.state.executed_sql
     )
+    assert any(sql.upper() == "ANALYZE CHUNKS" for sql in db.state.executed_sql)
 
     # Re-ingest with changed file set: delete README.md, add b.py.
     (repo_dir / "README.md").unlink()

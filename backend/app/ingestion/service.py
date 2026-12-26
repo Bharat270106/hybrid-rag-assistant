@@ -261,6 +261,14 @@ class IngestionService:
             formatted.extend(_format_vector_literal(vec, expected_dim) for vec in vectors)
         return formatted
 
+    async def _analyze_chunks(self) -> None:
+        """Refresh PostgreSQL planner statistics after bulk chunk commits."""
+        try:
+            async with self._db.pool.connection() as conn, conn.transaction():
+                await conn.execute("ANALYZE chunks")
+        except Exception:
+            logger.warning("Failed to run ANALYZE chunks after ingestion", exc_info=True)
+
     async def ingest_directory(
         self,
         repo_id: UUID,
@@ -276,6 +284,7 @@ class IngestionService:
         create_if_missing: bool = True,
     ) -> None:
         """Load, chunk, embed, and atomically replace repository data for repo_id."""
+        completed = False
         try:
             deduped_sizes = normalize_chunk_sizes(chunk_sizes)
             assert_schema_dimension_matches(
@@ -423,12 +432,15 @@ class IngestionService:
                         repo_id,
                     ),
                 )
+            completed = True
         except Exception as exc:
             await self._mark_failed(repo_id, str(exc))
             raise
         finally:
             if cleanup_dir is not None:
                 await asyncio.to_thread(_rmtree_ignore_errors, cleanup_dir)
+        if completed:
+            await self._analyze_chunks()
 
     async def ingest_github(
         self,

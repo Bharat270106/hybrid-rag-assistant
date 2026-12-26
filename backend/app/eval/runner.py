@@ -240,6 +240,7 @@ class EvalRunner:
         repo_id: UUID,
         summary: dict[str, Any],
         per_query_results: list[dict[str, Any]],
+        judge_mode: JudgeMode | None = None,
     ) -> None:
         """Persist completed benchmark summary and per-query results in eval_runs."""
         async with self._db.pool.connection() as conn, conn.transaction():
@@ -248,6 +249,7 @@ class EvalRunner:
                 UPDATE eval_runs
                 SET status = 'completed',
                     repo_id = %s,
+                    judge_mode = COALESCE(%s, judge_mode),
                     error_message = NULL,
                     summary = %s::jsonb,
                     per_query_results = %s::jsonb,
@@ -256,6 +258,7 @@ class EvalRunner:
                 """,
                 (
                     repo_id,
+                    judge_mode,
                     json.dumps(summary),
                     json.dumps(per_query_results),
                     run_id,
@@ -418,19 +421,37 @@ class EvalRunner:
                 raise
             return repo_id
 
-    async def _verify_target_repo_ready(self, repo_id: UUID) -> None:
+    async def _verify_target_repo_ready(
+        self, repo_id: UUID, chunk_sizes: list[int]
+    ) -> None:
         async with self._db.pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(
                 "SELECT status FROM repositories WHERE id = %s",
                 (repo_id,),
             )
             row = await cur.fetchone()
-        if row is None:
-            raise LookupError(f"Repository not found: {repo_id}")
-        repo_status = str(row[0])
-        if repo_status != "ready":
+            if row is None:
+                raise LookupError(f"Repository not found: {repo_id}")
+            repo_status = str(row[0])
+            if repo_status != "ready":
+                raise ValueError(
+                    f"Repository {repo_id} is not ready (status: {repo_status})"
+                )
+            await cur.execute(
+                """
+                SELECT chunk_size_config
+                FROM corpus_stats
+                WHERE repo_id = %s
+                ORDER BY chunk_size_config
+                """,
+                (repo_id,),
+            )
+            indexed_sizes = sorted({int(item[0]) for item in await cur.fetchall()})
+        missing_sizes = [size for size in chunk_sizes if size not in indexed_sizes]
+        if missing_sizes:
             raise ValueError(
-                f"Repository {repo_id} is not ready (status: {repo_status})"
+                f"Repository {repo_id} is missing requested chunk_sizes {missing_sizes}; "
+                f"indexed chunk_sizes: {indexed_sizes}"
             )
 
     async def _warm_pool(self) -> None:
@@ -451,6 +472,7 @@ class EvalRunner:
         dataset_jsonl: str | None = None,
         dataset_name: str | None = None,
         update_readme: bool = False,
+        write_artifacts: bool = True,
         run_id: UUID | None = None,
         persist: bool = True,
     ) -> dict[str, Any]:
@@ -520,7 +542,7 @@ class EvalRunner:
                 dataset = await asyncio.to_thread(load_dataset_jsonl, self.dataset_path)
 
             if repo_id is not None:
-                await self._verify_target_repo_ready(repo_id)
+                await self._verify_target_repo_ready(repo_id, resolved_sizes)
                 target_repo_id = repo_id
             else:
                 target_repo_id = await self.ensure_corpus_repo(resolved_sizes)
@@ -632,6 +654,11 @@ class EvalRunner:
                         }
                     )
 
+            effective_judge_mode: JudgeMode = (
+                "llm"
+                if any(r["judge_mode"] == "llm" for r in per_query_results)
+                else "deterministic"
+            )
             metadata = {
                 "run_id": str(active_run_id),
                 "repo_id": str(target_repo_id),
@@ -642,7 +669,8 @@ class EvalRunner:
                 "rrf_k": rrf_k,
                 "top_k": top_k,
                 "context_top_k": context_top_k,
-                "judge_mode": judge_mode,
+                "judge_mode": effective_judge_mode,
+                "requested_judge_mode": judge_mode,
                 "embedding_provider": self._settings.embedding_provider,
                 "embedding_model": self._settings.embedding_model,
                 "embedding_dim": self._settings.embedding_dim,
@@ -664,17 +692,19 @@ class EvalRunner:
                     update_readme_benchmarks, self.readme_path, markdown_block
                 )
 
-            await asyncio.to_thread(
-                _write_artifacts_sync,
-                self.results_dir,
-                latest_payload,
-                markdown_block,
-            )
+            if write_artifacts:
+                await asyncio.to_thread(
+                    _write_artifacts_sync,
+                    self.results_dir,
+                    latest_payload,
+                    markdown_block,
+                )
 
             if persist:
                 await self.mark_run_completed(
                     active_run_id,
                     repo_id=target_repo_id,
+                    judge_mode=effective_judge_mode,
                     summary={"rows": summary_rows, "metadata": metadata},
                     per_query_results=per_query_results,
                 )

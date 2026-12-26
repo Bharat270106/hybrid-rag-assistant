@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import tempfile
@@ -160,11 +161,20 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
             os.fsync(tmp_file.fileno())
         if existing_mode is not None:
             os.chmod(tmp_path, existing_mode)
-        os.replace(tmp_path, target_path)
-    except BaseException:
+        try:
+            os.replace(tmp_path, target_path)
+            tmp_path = None
+        except OSError as exc:
+            if exc.errno != errno.EBUSY:
+                raise
+            # Single-file Docker/Podman bind mounts return EBUSY on rename(2).
+            with open(target_path, "w", encoding="utf-8") as direct_file:
+                direct_file.write(content)
+                direct_file.flush()
+                os.fsync(direct_file.fileno())
+    finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def _read_and_validate_readme_markers(readme_path: Path) -> tuple[str, int, int]:

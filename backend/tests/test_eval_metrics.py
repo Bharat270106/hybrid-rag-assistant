@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import math
 import os
@@ -559,6 +560,29 @@ def test_atomic_write_cleans_up_temp_file_on_replace_failure(
     assert not (results_dir / "latest.json").exists()
     assert not (results_dir / "benchmark.md").exists()
     assert [p.name for p in results_dir.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_atomic_write_falls_back_in_place_on_ebusy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        f"# Title\n{BENCHMARK_START}\nold\n{BENCHMARK_END}\nFooter\n",
+        encoding="utf-8",
+    )
+
+    def _ebusy(src: Any, dst: Any) -> None:
+        raise OSError(errno.EBUSY, "Device or resource busy")
+
+    monkeypatch.setattr("app.eval.metrics.os.replace", _ebusy)
+
+    update_readme_benchmarks(readme, "| 512 | `hybrid_rrf` | 0.950 |")
+
+    updated = readme.read_text(encoding="utf-8")
+    assert "| 512 | `hybrid_rrf` | 0.950 |" in updated
+    assert "old" not in updated
+    assert "# Title" in updated and "Footer" in updated
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
 
 
 def test_parse_dataset_and_cli_flags(tmp_path: Path) -> None:

@@ -4,10 +4,12 @@ import psycopg
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from app.api.eval import router as eval_router
 from app.api.query import router as query_router
 from app.api.repos import router as repos_router
 from app.core.config import Settings, get_settings
 from app.db.pool import Database, assert_schema_dimension_matches
+from app.eval.runner import EvalRunner
 from app.ingestion.service import IngestionService
 from app.providers.base import EmbeddingProvider, LLMProvider
 from app.providers.embeddings import create_embedding_provider
@@ -22,6 +24,7 @@ def create_app(
     llm_provider: LLMProvider | None = None,
     ingestion_service: IngestionService | None = None,
     retriever: HybridRetriever | None = None,
+    eval_runner: EvalRunner | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -46,6 +49,13 @@ def create_app(
             db=resolved_db,
             embedding_provider=resolved_embedding_provider,
         )
+        resolved_eval_runner = eval_runner or EvalRunner(
+            db=resolved_db,
+            settings=resolved_settings,
+            ingestion_service=resolved_ingestion_service,
+            retriever=resolved_retriever,
+            llm_provider=resolved_llm_provider,
+        )
 
         app.state.settings = resolved_settings
         app.state.db = resolved_db
@@ -53,6 +63,7 @@ def create_app(
         app.state.llm_provider = resolved_llm_provider
         app.state.ingestion_service = resolved_ingestion_service
         app.state.retriever = resolved_retriever
+        app.state.eval_runner = resolved_eval_runner
 
         await resolved_db.open()
         try:
@@ -71,6 +82,7 @@ def create_app(
     )
     app.include_router(repos_router)
     app.include_router(query_router)
+    app.include_router(eval_router)
 
     @app.get("/health")
     async def health():

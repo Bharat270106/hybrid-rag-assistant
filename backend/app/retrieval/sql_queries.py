@@ -44,8 +44,6 @@ matched_chunks AS (
     WHERE c.repo_id = %(repo_id)s
       AND c.chunk_size_config = %(chunk_size)s
       AND c.tsv @@ to_tsquery('english', %(tsquery_text)s)
-    ORDER BY ts_rank_cd(c.tsv, to_tsquery('english', %(tsquery_text)s)) DESC
-    LIMIT %(bm25_shortlist_limit)s
 ),
 bm25_scored AS (
     SELECT

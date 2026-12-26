@@ -594,7 +594,6 @@ async def test_pg_queries_compatible_with_gin_and_hnsw_indexes(pg_db: Database):
                         "query_terms_text": "verify_token",
                         "bm25_k1": 1.5,
                         "bm25_b": 0.75,
-                        "bm25_shortlist_limit": 200,
                         "candidate_limit": 50,
                         "top_k": 5,
                     },
@@ -616,5 +615,88 @@ async def test_pg_queries_compatible_with_gin_and_hnsw_indexes(pg_db: Database):
                 )
                 vector_plan = "\n".join(row[0] for row in await cur.fetchall())
                 assert "idx_chunks_embedding_hnsw" in vector_plan
+    finally:
+        await _delete_repo(pg_db, repo_id)
+
+
+async def test_pg_rare_exact_symbol_not_evicted_by_common_term_decoys(pg_db: Database):
+    repo_id = await _create_repo(pg_db, "rare-symbol-regression")
+    try:
+        decoy_rows = [
+            {
+                "label": f"decoy_{i}",
+                "file_path": f"handlers/h{i}.py",
+                "symbol_name": f"handle_error_{i}",
+                "start_line": 1,
+                "end_line": 5,
+                "content": (
+                    f"def handle_error_{i}():\n"
+                    "    error error error error config config config config"
+                ),
+                "token_count": 20,
+                "embedding": _unit_vec({5: 1.0}),
+            }
+            for i in range(220)
+        ]
+        rows = decoy_rows + [
+            {
+                "label": "exact_symbol",
+                "file_path": "auth/tokens.py",
+                "symbol_name": "verify_token",
+                "start_line": 1,
+                "end_line": 4,
+                "content": "def verify_token(raw_token: str) -> bool: return bool(raw_token)",
+                "token_count": 12,
+                # Ranks #2 in vector (behind unrelated_vec at #1) so BM25 rank #1 decides RRF #1.
+                "embedding": _unit_vec({0: 0.2, 6: 0.98}),
+            },
+            {
+                "label": "unrelated_vec",
+                "file_path": "docs/overview.md",
+                "symbol_name": "overview",
+                "start_line": 1,
+                "end_line": 3,
+                "content": "Architectural notes covering deployment topology and monitoring.",
+                "token_count": 10,
+                "embedding": _unit_vec({0: 0.9, 1: 0.43}),
+            },
+        ]
+        ids = await _seed_chunks(pg_db, repo_id, rows)
+
+        retriever = HybridRetriever(
+            db=pg_db,
+            embedding_provider=_FakeEmbeddingProvider(query_vector=_unit_vec({0: 1.0})),
+        )
+        query = "How does verify_token handle error config?"
+
+        bm25_chunks, _ = await retriever.search(
+            repo_id=repo_id,
+            query=query,
+            strategy="bm25",
+            top_k=5,
+            chunk_size=512,
+        )
+        assert len(bm25_chunks) == 5
+        assert bm25_chunks[0].chunk_id == ids["exact_symbol"]
+        assert bm25_chunks[0].bm25_rank == 1
+        assert bm25_chunks[0].bm25_score > bm25_chunks[1].bm25_score
+
+        hybrid_chunks, _ = await retriever.search(
+            repo_id=repo_id,
+            query=query,
+            strategy="hybrid_rrf",
+            top_k=5,
+            chunk_size=512,
+            rrf_k=60,
+        )
+        assert len(hybrid_chunks) == 5
+        assert hybrid_chunks[0].chunk_id == ids["exact_symbol"]
+        assert hybrid_chunks[0].bm25_rank == 1
+        assert hybrid_chunks[0].vector_rank == 2
+        assert math.isclose(
+            hybrid_chunks[0].rrf_score,
+            compute_rrf(bm25_rank=1, vector_rank=2, rrf_k=60),
+            rel_tol=1e-9,
+        )
     finally:
         await _delete_repo(pg_db, repo_id)

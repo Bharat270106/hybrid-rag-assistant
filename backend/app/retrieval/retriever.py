@@ -146,7 +146,6 @@ class HybridRetriever:
                     "query_terms_text": tsquery_text.replace(" | ", " "),
                     "bm25_k1": BM25_K1,
                     "bm25_b": BM25_B,
-                    "bm25_shortlist_limit": max(effective_candidate_limit * 4, 200),
                 }
             )
         elif strategy == "vector":
@@ -159,7 +158,6 @@ class HybridRetriever:
                     "query_terms_text": tsquery_text.replace(" | ", " "),
                     "bm25_k1": BM25_K1,
                     "bm25_b": BM25_B,
-                    "bm25_shortlist_limit": max(effective_candidate_limit * 4, 200),
                     "rrf_k": rrf_k,
                 }
             )

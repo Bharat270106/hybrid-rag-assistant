@@ -1,0 +1,31 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Environment
+.env
+.env.local
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+
+# Local data & caches
+local_repos/*
+!local_repos/.gitkeep
+fastembed_cache/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+
+# Agent working files
+.superpowers/

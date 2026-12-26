@@ -1,3 +1,40 @@
 from app.ingestion.chunker import ChunkRecord, chunk_file, estimate_tokens
+from app.ingestion.loader import (
+    ALLOWED_EXTENSIONS,
+    IGNORED_DIRS,
+    IGNORED_FILES,
+    LoadedFile,
+    UnsafeArchiveError,
+    UploadTooLargeError,
+    clone_github_repo,
+    extract_zip_safely,
+    load_local_directory,
+    resolve_local_repo_path,
+    save_uploaded_files_safely,
+    validate_archive_relative_path,
+    validate_git_branch,
+    validate_github_url,
+)
+from app.ingestion.service import IngestionService, normalize_chunk_sizes
 
-__all__ = ["ChunkRecord", "chunk_file", "estimate_tokens"]
+__all__ = [
+    "ALLOWED_EXTENSIONS",
+    "IGNORED_DIRS",
+    "IGNORED_FILES",
+    "ChunkRecord",
+    "IngestionService",
+    "LoadedFile",
+    "UnsafeArchiveError",
+    "UploadTooLargeError",
+    "chunk_file",
+    "clone_github_repo",
+    "estimate_tokens",
+    "extract_zip_safely",
+    "load_local_directory",
+    "normalize_chunk_sizes",
+    "resolve_local_repo_path",
+    "save_uploaded_files_safely",
+    "validate_archive_relative_path",
+    "validate_git_branch",
+    "validate_github_url",
+]

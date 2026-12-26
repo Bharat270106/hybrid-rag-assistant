@@ -4,13 +4,21 @@ import psycopg
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from app.api.repos import router as repos_router
 from app.core.config import Settings, get_settings
-from app.db.pool import Database
+from app.db.pool import Database, assert_schema_dimension_matches
+from app.ingestion.service import IngestionService
+from app.providers.base import EmbeddingProvider, LLMProvider
+from app.providers.embeddings import create_embedding_provider
+from app.providers.llm import create_llm_provider
 
 
 def create_app(
     settings: Settings | None = None,
     db: Database | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
+    llm_provider: LLMProvider | None = None,
+    ingestion_service: IngestionService | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -18,12 +26,32 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        resolved_embedding_provider = embedding_provider or create_embedding_provider(
+            resolved_settings
+        )
+        resolved_llm_provider = llm_provider or create_llm_provider(resolved_settings)
+        assert_schema_dimension_matches(
+            db_dim=resolved_settings.embedding_dim,
+            active_dim=resolved_embedding_provider.dimension,
+        )
+        resolved_ingestion_service = ingestion_service or IngestionService(
+            db=resolved_db,
+            embedding_provider=resolved_embedding_provider,
+            settings=resolved_settings,
+        )
+
         app.state.settings = resolved_settings
         app.state.db = resolved_db
+        app.state.embedding_provider = resolved_embedding_provider
+        app.state.llm_provider = resolved_llm_provider
+        app.state.ingestion_service = resolved_ingestion_service
+
         await resolved_db.open()
         try:
             await resolved_db.init_schema(resolved_settings.embedding_dim)
-            await resolved_db.verify_embedding_dimension(resolved_settings.embedding_dim)
+            await resolved_db.verify_embedding_dimension(
+                resolved_embedding_provider.dimension
+            )
             yield
         finally:
             await resolved_db.close()
@@ -33,6 +61,7 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    app.include_router(repos_router)
 
     @app.get("/health")
     async def health():

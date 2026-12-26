@@ -1,5 +1,6 @@
+import httpx
 import pytest
-from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.core.config import Settings, get_settings
 from app.db.pool import Database, assert_schema_dimension_matches, render_schema_sql
@@ -23,6 +24,33 @@ def test_settings_defaults():
     assert hasattr(s, "llm_api_key")
     assert hasattr(s, "gemini_api_key")
     assert get_settings() is not None
+
+
+def test_settings_normalizes_blank_optional_env_vars_to_none(monkeypatch):
+    for key in (
+        "EMBEDDING_BASE_URL",
+        "EMBEDDING_API_KEY",
+        "LLM_MODEL",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "GEMINI_API_KEY",
+    ):
+        monkeypatch.setenv(key, "   ")
+
+    s = Settings(_env_file=None)
+    assert s.embedding_base_url is None
+    assert s.embedding_api_key is None
+    assert s.llm_model is None
+    assert s.llm_base_url is None
+    assert s.llm_api_key is None
+    assert s.gemini_api_key is None
+
+
+def test_settings_rejects_non_positive_embedding_dim():
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, embedding_dim=0)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, embedding_dim=-384)
 
 
 def test_schema_templates_embedding_dim():
@@ -55,7 +83,7 @@ def test_dimension_mismatch_raises_clear_error():
         assert_schema_dimension_matches(db_dim=384, active_dim=1536)
 
 
-def test_health_endpoint_reports_ok_with_mocked_db():
+async def test_health_endpoint_reports_ok_with_mocked_db():
     class _FakeCursor:
         async def execute(self, query):
             self._query = query
@@ -108,25 +136,29 @@ def test_health_endpoint_reports_ok_with_mocked_db():
     settings = Settings(_env_file=None)
     app = create_app(settings=settings, db=fake_db)
 
-    with TestClient(app) as client:
+    async with app.router.lifespan_context(app):
         assert fake_db.opened is True
         assert fake_db.init_dim == 384
         assert fake_db.verified_dim == 384
 
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        body = resp.json()
-        assert body["status"] == "ok"
-        assert body["database"] == "ok"
-        assert body["pgvector"] == "0.7.4"
-        assert body["embedding_provider"] == "fastembed"
-        assert body["embedding_dim"] == 384
-        assert body["llm_provider"] == "auto"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            resp = await client.get("/health")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["status"] == "ok"
+            assert body["database"] == "ok"
+            assert body["pgvector"] == "0.7.4"
+            assert body["embedding_provider"] == "fastembed"
+            assert body["embedding_dim"] == 384
+            assert body["llm_provider"] == "auto"
 
     assert fake_db.closed is True
 
 
-def test_health_endpoint_returns_503_when_pgvector_missing_or_db_errors():
+async def test_health_endpoint_returns_503_when_pgvector_missing_or_db_errors():
     class _MissingPgvectorCursor:
         async def execute(self, query):
             self._query = query
@@ -171,8 +203,11 @@ def test_health_endpoint_returns_503_when_pgvector_missing_or_db_errors():
             return expected_dim
 
     app = create_app(settings=Settings(_env_file=None), db=_FakeDb())
-    with TestClient(app) as client:
-        resp = client.get("/health")
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        resp = await client.get("/health")
         assert resp.status_code == 503
         assert resp.json()["status"] == "degraded"
         assert resp.json()["pgvector"] is None
@@ -184,8 +219,13 @@ def test_health_endpoint_returns_503_when_pgvector_missing_or_db_errors():
     error_db = _FakeDb()
     error_db.pool = _ErrorPool()
     app_err = create_app(settings=Settings(_env_file=None), db=error_db)
-    with TestClient(app_err) as client:
-        resp = client.get("/health")
+    async with (
+        app_err.router.lifespan_context(app_err),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_err), base_url="http://test"
+        ) as client,
+    ):
+        resp = await client.get("/health")
         assert resp.status_code == 503
         assert resp.json()["status"] == "error"
         assert resp.json()["database"] == "error"
@@ -256,4 +296,3 @@ async def test_database_init_schema_and_verify_dimension():
 
     with pytest.raises(RuntimeError, match="EMBEDDING_DIM"):
         await db.verify_embedding_dimension(1536)
-

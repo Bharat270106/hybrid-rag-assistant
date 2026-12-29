@@ -1,3 +1,5 @@
+import os
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -32,6 +34,17 @@ class FastEmbedProvider(EmbeddingProvider):
     def _get_model(self) -> Any:
         """Lazily import and initialize fastembed.TextEmbedding."""
         if self._model is None:
+            if self._cache_dir:
+                cache_root = Path(self._cache_dir)
+                hf_root = cache_root / "hf"
+                hf_root.mkdir(parents=True, exist_ok=True)
+                os.environ.setdefault("FASTEMBED_CACHE_PATH", str(cache_root))
+                os.environ.setdefault("HF_HOME", str(hf_root))
+                os.environ.setdefault("HF_HUB_CACHE", str(hf_root / "hub"))
+                os.environ.setdefault("HF_XET_CACHE", str(hf_root / "xet"))
+                os.environ.setdefault("XDG_CACHE_HOME", str(cache_root))
+                os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
             from fastembed import TextEmbedding
 
             kwargs: dict[str, Any] = {"model_name": self._model_name}

@@ -119,7 +119,19 @@ def test_settings_applies_vercel_defaults(monkeypatch):
     ]
 
 
-def test_fastembed_provider_passes_cache_dir(monkeypatch):
+def test_fastembed_provider_passes_cache_dir(monkeypatch, tmp_path: Path):
+    import os
+
+    for key in (
+        "FASTEMBED_CACHE_PATH",
+        "HF_HOME",
+        "HF_HUB_CACHE",
+        "HF_XET_CACHE",
+        "XDG_CACHE_HOME",
+        "HF_HUB_DISABLE_XET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
     recorded: dict[str, object] = {}
 
     class _FakeTextEmbedding:
@@ -135,17 +147,20 @@ def test_fastembed_provider_passes_cache_dir(monkeypatch):
         SimpleNamespace(TextEmbedding=_FakeTextEmbedding),
     )
 
+    cache_path = str(tmp_path / "custom-fastembed")
     provider = FastEmbedProvider(
         model_name="BAAI/bge-small-en-v1.5",
         dimension=384,
-        cache_dir="/tmp/custom-fastembed",
+        cache_dir=cache_path,
     )
     vectors = provider.embed_documents(["hello"])
     assert len(vectors) == 1
     assert recorded == {
         "model_name": "BAAI/bge-small-en-v1.5",
-        "cache_dir": "/tmp/custom-fastembed",
+        "cache_dir": cache_path,
     }
+    assert os.environ["HF_HOME"] == str(Path(cache_path) / "hf")
+    assert os.environ["HF_HUB_DISABLE_XET"] == "1"
 
 
 def _make_zip_bytes(entries: dict[str, bytes], *, comment: bytes = b"") -> bytes:

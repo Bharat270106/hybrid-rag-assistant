@@ -2106,4 +2106,76 @@ describe("HybridRAG Frontend", () => {
     expect(screen.queryByRole("button", { name: /clear selected/i })).not.toBeInTheDocument();
     expect(uploadCalled).toBe(false);
   });
+
+  it("hides local ingestion, shows lock notice when admin_required, and attaches X-API-Key after unlock", async () => {
+    const user = userEvent.setup();
+    window.sessionStorage.clear();
+    let capturedApiKeyHeader: string | null = null;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url === "/health" && method === "GET") {
+        return jsonResponse({
+          status: "ok",
+          database: "ok",
+          pgvector: "0.8.0",
+          embedding_provider: "fastembed",
+          embedding_model: "BAAI/bge-small-en-v1.5",
+          embedding_dim: 384,
+          llm_provider: "extractive",
+          admin_required: true,
+          local_ingestion_enabled: false,
+          max_upload_bytes: 4000000,
+        });
+      }
+      if (url === "/api/repos" && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url === "/api/repos/ingest" && method === "POST") {
+        const headers = new Headers(init?.headers);
+        capturedApiKeyHeader = headers.get("X-API-Key");
+        return jsonResponse(
+          {
+            repo_id: "repo-gh-1",
+            name: "hello-world",
+            source_type: "github",
+            source_uri: "https://github.com/octocat/hello-world",
+            status: "ready",
+            chunk_sizes: [256, 512, 1024],
+          },
+          202
+        );
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    const lockButton = await screen.findByTestId("admin-key-toggle");
+    expect(lockButton).toHaveTextContent(/locked/i);
+
+    await user.click(screen.getByRole("button", { name: /^repositories$/i }));
+    expect(screen.queryByRole("button", { name: /local path/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/public read-only mode/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /unlock admin key/i }));
+    await user.type(screen.getByLabelText(/x-api-key/i), "my-secret-admin-key");
+    await user.click(screen.getByRole("button", { name: /save key/i }));
+
+    expect(screen.getByTestId("admin-key-toggle")).toHaveTextContent(/admin/i);
+
+    await user.type(
+      screen.getByLabelText(/github repository url/i),
+      "https://github.com/octocat/hello-world"
+    );
+    await user.click(screen.getByRole("button", { name: /ingest repository/i }));
+
+    await waitFor(() => {
+      expect(capturedApiKeyHeader).toBe("my-secret-admin-key");
+    });
+    window.sessionStorage.clear();
+  });
 });

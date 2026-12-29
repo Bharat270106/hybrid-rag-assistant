@@ -12,6 +12,7 @@ from uuid import UUID
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Depends,
     File,
     Form,
     HTTPException,
@@ -22,6 +23,7 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 
+from app.api.security import require_admin_key
 from app.core.config import Settings
 from app.db.pool import Database
 from app.ingestion.loader import (
@@ -221,6 +223,7 @@ def _get_state_deps(request: Request) -> tuple[Settings, Database, IngestionServ
     "/ingest",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=IngestAcceptedResponse,
+    dependencies=[Depends(require_admin_key)],
 )
 async def ingest_repository(
     payload: IngestRepoRequest,
@@ -228,7 +231,7 @@ async def ingest_repository(
     background_tasks: BackgroundTasks,
 ) -> IngestAcceptedResponse:
     """Queue asynchronous ingestion for a public GitHub URL or container-local path."""
-    settings, _, ingestion_service = _get_state_deps(request)
+    settings, db, ingestion_service = _get_state_deps(request)
 
     try:
         chunk_sizes = normalize_chunk_sizes(payload.chunk_sizes)
@@ -255,20 +258,42 @@ async def ingest_repository(
             source_uri=safe_url,
             branch=safe_branch,
         )
-        background_tasks.add_task(
-            ingestion_service.run_github_job,
-            repo_id,
-            safe_url,
-            safe_branch,
-            chunk_sizes,
-        )
+        repo_status = "pending"
+        if settings.run_jobs_inline:
+            await ingestion_service.run_github_job(
+                repo_id,
+                safe_url,
+                safe_branch,
+                chunk_sizes,
+            )
+            async with db.pool.connection() as conn, conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT status FROM repositories WHERE id = %s",
+                    (repo_id,),
+                )
+                row = await cur.fetchone()
+            repo_status = str(row[0]) if row else "failed"
+        else:
+            background_tasks.add_task(
+                ingestion_service.run_github_job,
+                repo_id,
+                safe_url,
+                safe_branch,
+                chunk_sizes,
+            )
         return IngestAcceptedResponse(
             repo_id=str(repo_id),
             name=repo_name,
             source_type="github",
             source_uri=safe_url,
-            status="pending",
+            status=repo_status,
             chunk_sizes=chunk_sizes,
+        )
+
+    if settings.disable_local_ingestion:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Local path repository ingestion is disabled in this deployment.",
         )
 
     try:
@@ -293,18 +318,33 @@ async def ingest_repository(
         source_type="local",
         source_uri=source_uri,
     )
-    background_tasks.add_task(
-        ingestion_service.run_directory_job,
-        repo_id,
-        resolved_dir,
-        chunk_sizes,
-    )
+    repo_status = "pending"
+    if settings.run_jobs_inline:
+        await ingestion_service.run_directory_job(
+            repo_id,
+            resolved_dir,
+            chunk_sizes,
+        )
+        async with db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT status FROM repositories WHERE id = %s",
+                (repo_id,),
+            )
+            row = await cur.fetchone()
+        repo_status = str(row[0]) if row else "failed"
+    else:
+        background_tasks.add_task(
+            ingestion_service.run_directory_job,
+            repo_id,
+            resolved_dir,
+            chunk_sizes,
+        )
     return IngestAcceptedResponse(
         repo_id=str(repo_id),
         name=repo_name,
         source_type="local",
         source_uri=source_uri,
-        status="pending",
+        status=repo_status,
         chunk_sizes=chunk_sizes,
     )
 
@@ -313,6 +353,7 @@ async def ingest_repository(
     "/upload",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=IngestAcceptedResponse,
+    dependencies=[Depends(require_admin_key)],
 )
 async def upload_repository(
     request: Request,
@@ -323,7 +364,7 @@ async def upload_repository(
     files: Annotated[list[UploadFile] | None, File()] = None,
 ) -> IngestAcceptedResponse:
     """Safely accept a .zip archive or multi-file upload and queue async ingestion."""
-    settings, _, ingestion_service = _get_state_deps(request)
+    settings, db, ingestion_service = _get_state_deps(request)
     parsed_sizes = _parse_chunk_sizes_form(chunk_sizes)
 
     has_archive = archive is not None
@@ -402,19 +443,35 @@ async def upload_repository(
         await asyncio.to_thread(_rmtree_ignore_errors, temp_dir)
         raise
 
-    background_tasks.add_task(
-        ingestion_service.run_directory_job,
-        repo_id,
-        temp_dir,
-        parsed_sizes,
-        cleanup_dir=temp_dir,
-    )
+    repo_status = "pending"
+    if settings.run_jobs_inline:
+        await ingestion_service.run_directory_job(
+            repo_id,
+            temp_dir,
+            parsed_sizes,
+            cleanup_dir=temp_dir,
+        )
+        async with db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute(
+                "SELECT status FROM repositories WHERE id = %s",
+                (repo_id,),
+            )
+            row = await cur.fetchone()
+        repo_status = str(row[0]) if row else "failed"
+    else:
+        background_tasks.add_task(
+            ingestion_service.run_directory_job,
+            repo_id,
+            temp_dir,
+            parsed_sizes,
+            cleanup_dir=temp_dir,
+        )
     return IngestAcceptedResponse(
         repo_id=str(repo_id),
         name=repo_name,
         source_type="upload",
         source_uri=source_uri,
-        status="pending",
+        status=repo_status,
         chunk_sizes=parsed_sizes,
     )
 
@@ -497,7 +554,11 @@ async def get_repository(repo_id: UUID, request: Request) -> RepositoryDetail:
     )
 
 
-@router.delete("/{repo_id}", response_model=DeleteRepositoryResponse)
+@router.delete(
+    "/{repo_id}",
+    response_model=DeleteRepositoryResponse,
+    dependencies=[Depends(require_admin_key)],
+)
 async def delete_repository(
     repo_id: UUID, request: Request
 ) -> DeleteRepositoryResponse:

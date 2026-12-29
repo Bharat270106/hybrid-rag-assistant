@@ -2,9 +2,11 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, StrictInt
 
+from app.api.security import require_admin_key
+from app.core.config import Settings
 from app.db.pool import Database
 from app.eval.runner import (
     DEFAULT_CHUNK_SIZES,
@@ -107,6 +109,7 @@ def _get_eval_deps(request: Request) -> tuple[Database, EvalRunner]:
     "/run",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=EvalRunAcceptedResponse,
+    dependencies=[Depends(require_admin_key)],
 )
 async def trigger_eval_run(
     payload: EvalRunRequest,
@@ -194,25 +197,46 @@ async def trigger_eval_run(
         config=config,
         status="pending",
     )
-    background_tasks.add_task(
-        eval_runner.execute_run_job,
-        run_id,
-        chunk_sizes=chunk_sizes,
-        strategies=strategies,
-        judge_mode=payload.judge_mode,
-        rrf_k=payload.rrf_k,
-        top_k=payload.top_k,
-        repo_id=payload.repo_id,
-        dataset_jsonl=payload.dataset_jsonl,
-        dataset_name=dataset_name,
-        update_readme=payload.update_readme,
-        write_artifacts=payload.write_artifacts,
-    )
+    settings: Settings | None = getattr(request.app.state, "settings", None)
+    run_status = "pending"
+    if settings and settings.run_jobs_inline:
+        await eval_runner.execute_run_job(
+            run_id,
+            chunk_sizes=chunk_sizes,
+            strategies=strategies,
+            judge_mode=payload.judge_mode,
+            rrf_k=payload.rrf_k,
+            top_k=payload.top_k,
+            repo_id=payload.repo_id,
+            dataset_jsonl=payload.dataset_jsonl,
+            dataset_name=dataset_name,
+            update_readme=payload.update_readme,
+            write_artifacts=payload.write_artifacts,
+        )
+        async with db.pool.connection() as conn, conn.cursor() as cur:
+            await cur.execute("SELECT status FROM eval_runs WHERE id = %s", (run_id,))
+            row = await cur.fetchone()
+        run_status = str(row[0]) if row else "failed"
+    else:
+        background_tasks.add_task(
+            eval_runner.execute_run_job,
+            run_id,
+            chunk_sizes=chunk_sizes,
+            strategies=strategies,
+            judge_mode=payload.judge_mode,
+            rrf_k=payload.rrf_k,
+            top_k=payload.top_k,
+            repo_id=payload.repo_id,
+            dataset_jsonl=payload.dataset_jsonl,
+            dataset_name=dataset_name,
+            update_readme=payload.update_readme,
+            write_artifacts=payload.write_artifacts,
+        )
     run_id_str = str(run_id)
     return EvalRunAcceptedResponse(
         run_id=run_id_str,
         id=run_id_str,
-        status="pending",
+        status=run_status,
         repo_id=str(payload.repo_id) if payload.repo_id is not None else None,
         dataset_name=dataset_name,
         judge_mode=payload.judge_mode,

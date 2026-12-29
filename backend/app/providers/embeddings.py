@@ -15,11 +15,13 @@ class FastEmbedProvider(EmbeddingProvider):
         self,
         model_name: str = "BAAI/bge-small-en-v1.5",
         dimension: int = 384,
+        cache_dir: str | None = None,
     ) -> None:
         if dimension <= 0:
             raise ValueError(f"dimension must be positive, got {dimension}")
         self._model_name = model_name
         self._dimension = dimension
+        self._cache_dir = cache_dir
         self._model: Any = None
 
     @property
@@ -32,7 +34,10 @@ class FastEmbedProvider(EmbeddingProvider):
         if self._model is None:
             from fastembed import TextEmbedding
 
-            self._model = TextEmbedding(model_name=self._model_name)
+            kwargs: dict[str, Any] = {"model_name": self._model_name}
+            if self._cache_dir:
+                kwargs["cache_dir"] = self._cache_dir
+            self._model = TextEmbedding(**kwargs)
         return self._model
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -135,6 +140,7 @@ def create_embedding_provider(settings: Settings) -> EmbeddingProvider:
         return FastEmbedProvider(
             model_name=settings.embedding_model,
             dimension=settings.embedding_dim,
+            cache_dir=settings.fastembed_cache_path,
         )
 
     if provider in {"openai_compatible", "openai"}:

@@ -17,7 +17,7 @@ class QueryRequest(BaseModel):
     """Request payload for hybrid RAG retrieval, generation, and grounding check."""
 
     repo_id: UUID
-    query: str
+    query: str = Field(..., max_length=2000)
     strategy: RetrievalStrategy = "hybrid_rrf"
     top_k: StrictInt = Field(default=5, ge=1, le=50)
     chunk_size: StrictInt = Field(default=512, gt=0)

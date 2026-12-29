@@ -49,6 +49,8 @@ class Database:
             conninfo=self._dsn,
             min_size=self._min_size,
             max_size=self._max_size,
+            max_idle=60.0 if self._min_size == 0 else 300.0,
+            check=AsyncConnectionPool.check_connection,
             open=False,
         )
         await pool.open()

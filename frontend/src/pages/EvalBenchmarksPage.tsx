@@ -27,6 +27,9 @@ import EvalCharts from "../components/EvalCharts";
 
 interface EvalBenchmarksPageProps {
   repos: RepositorySummary[];
+  adminRequired?: boolean;
+  hasAdminKey?: boolean;
+  onRequestAdminUnlock?: () => void;
 }
 
 const CHUNK_SIZE_OPTIONS = [256, 512, 1024];
@@ -49,7 +52,12 @@ function formatPercent(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
-export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
+export default function EvalBenchmarksPage({
+  repos,
+  adminRequired = false,
+  hasAdminKey = false,
+  onRequestAdminUnlock,
+}: EvalBenchmarksPageProps) {
   const readyRepos = useMemo(
     () => repos.filter((repo) => repo.status === "ready"),
     [repos]
@@ -332,7 +340,16 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {adminRequired && !hasAdminKey && onRequestAdminUnlock && (
+              <button
+                type="button"
+                onClick={onRequestAdminUnlock}
+                className="rounded-xl border border-warm bg-warm-soft px-3 py-2 text-xs font-medium text-warm transition hover:opacity-90"
+              >
+                Unlock Admin Key
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void refreshRuns()}

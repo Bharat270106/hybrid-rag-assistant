@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.eval import router as eval_router
@@ -28,7 +29,10 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
-    resolved_db = db or Database(resolved_settings.database_url)
+    resolved_db = db or Database(
+        resolved_settings.database_url,
+        min_size=0 if resolved_settings.is_vercel else 1,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -80,6 +84,15 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    cors_origins = resolved_settings.get_cors_origins()
+    if cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", "X-API-Key", "Authorization"],
+            allow_credentials=False,
+        )
     app.include_router(repos_router)
     app.include_router(query_router)
     app.include_router(eval_router)
@@ -94,6 +107,9 @@ def create_app(
             "embedding_model": active_settings.embedding_model,
             "embedding_dim": active_settings.embedding_dim,
             "llm_provider": active_llm_provider.name,
+            "admin_required": bool(active_settings.admin_api_key),
+            "local_ingestion_enabled": not active_settings.disable_local_ingestion,
+            "max_upload_bytes": active_settings.max_upload_bytes,
         }
         try:
             async with active_db.pool.connection() as conn, conn.cursor() as cur:

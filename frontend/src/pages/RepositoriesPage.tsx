@@ -26,6 +26,11 @@ interface RepositoriesPageProps {
   error: string | null;
   onRefresh: () => Promise<void>;
   onSelectForAsk: (repoId: string) => void;
+  localIngestionEnabled?: boolean;
+  maxUploadBytes?: number;
+  adminRequired?: boolean;
+  hasAdminKey?: boolean;
+  onRequestAdminUnlock?: () => void;
 }
 
 type IngestMode = "github" | "upload" | "local";
@@ -142,6 +147,11 @@ export default function RepositoriesPage({
   error,
   onRefresh,
   onSelectForAsk,
+  localIngestionEnabled = true,
+  maxUploadBytes,
+  adminRequired = false,
+  hasAdminKey = false,
+  onRequestAdminUnlock,
 }: RepositoriesPageProps) {
   const [mode, setMode] = useState<IngestMode>("github");
   const [uploadKind, setUploadKind] = useState<UploadKind>("zip");
@@ -327,6 +337,11 @@ export default function RepositoriesPage({
         setGithubBranch("");
         setRepoName("");
       } else if (mode === "local") {
+        if (!localIngestionEnabled) {
+          setFormError("Local path ingestion is disabled in this deployment.");
+          setSubmitting(false);
+          return;
+        }
         const trimmedPath = localPath.trim();
         if (!trimmedPath) {
           setFormError("Enter a container-mounted repository path under /repos.");
@@ -408,8 +423,9 @@ export default function RepositoriesPage({
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-ink">Repositories</h2>
           <p className="text-xs text-ink-muted">
-            Ingest GitHub repositories, drop a .zip archive or project folder, or mount a local
-            path under <code className="font-mono text-ink-secondary">/repos</code>.
+            {localIngestionEnabled
+              ? "Ingest GitHub repositories, drop a .zip archive or project folder, or mount a local path under /repos."
+              : `Ingest public GitHub repositories or upload a .zip archive / folder${maxUploadBytes ? ` (up to ${formatBytes(maxUploadBytes)})` : ""}.`}
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-full border border-subtle bg-surface px-2.5 py-1 font-mono text-[11px] text-ink-secondary">
@@ -455,23 +471,43 @@ export default function RepositoriesPage({
               <Upload className="h-3.5 w-3.5" />
               Upload .zip / Folder
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode("local");
-                resetMessages();
-              }}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                mode === "local"
-                  ? "border border-sage bg-sage-soft text-sage shadow-sm"
-                  : "border border-transparent text-ink-secondary hover:bg-muted hover:text-ink"
-              }`}
-            >
-              <HardDrive className="h-3.5 w-3.5" />
-              Local Path
-            </button>
+            {localIngestionEnabled && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("local");
+                  resetMessages();
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  mode === "local"
+                    ? "border border-sage bg-sage-soft text-sage shadow-sm"
+                    : "border border-transparent text-ink-secondary hover:bg-muted hover:text-ink"
+                }`}
+              >
+                <HardDrive className="h-3.5 w-3.5" />
+                Local Path
+              </button>
+            )}
           </div>
         </header>
+
+        {adminRequired && !hasAdminKey && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle bg-warm-soft px-5 py-2.5 text-xs text-warm">
+            <span>
+              Public read-only mode: enter the Admin API Key to ingest, upload, or delete
+              repositories.
+            </span>
+            {onRequestAdminUnlock && (
+              <button
+                type="button"
+                onClick={onRequestAdminUnlock}
+                className="rounded-lg border border-warm bg-elevated px-2.5 py-1 text-[11px] font-semibold text-warm transition hover:opacity-90"
+              >
+                Unlock Admin Key
+              </button>
+            )}
+          </div>
+        )}
 
         <form onSubmit={handleIngestSubmit} className="space-y-4 p-5">
           {mode === "github" && (

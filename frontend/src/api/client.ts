@@ -6,7 +6,46 @@ export interface HealthResponse {
   embedding_model: string;
   embedding_dim: number;
   llm_provider: string;
+  admin_required?: boolean;
+  local_ingestion_enabled?: boolean;
+  max_upload_bytes?: number;
   detail?: string;
+}
+
+export const ADMIN_KEY_STORAGE_KEY = "hybridrag-admin-key";
+export const ADMIN_KEY_CHANGED_EVENT = "hybridrag:admin-key-changed";
+
+export function getStoredAdminKey(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(ADMIN_KEY_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredAdminKey(key: string): void {
+  if (typeof window === "undefined") return;
+  const trimmed = key.trim();
+  try {
+    if (trimmed) {
+      window.sessionStorage.setItem(ADMIN_KEY_STORAGE_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_KEY_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write errors in restricted browser contexts.
+  }
+  window.dispatchEvent(new Event(ADMIN_KEY_CHANGED_EVENT));
+}
+
+function withAdminHeaders(headers?: HeadersInit): Headers {
+  const merged = new Headers(headers);
+  const key = getStoredAdminKey();
+  if (key && !merged.has("X-API-Key")) {
+    merged.set("X-API-Key", key);
+  }
+  return merged;
 }
 
 export interface RepositorySummary {
@@ -291,7 +330,7 @@ export async function ingestRepo(
 ): Promise<IngestAcceptedResponse> {
   return requestJson<IngestAcceptedResponse>("/api/repos/ingest", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: withAdminHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
 }
@@ -331,6 +370,7 @@ export async function uploadRepo({
 
   return requestJson<IngestAcceptedResponse>("/api/repos/upload", {
     method: "POST",
+    headers: withAdminHeaders(),
     body: formData,
   });
 }
@@ -338,7 +378,7 @@ export async function uploadRepo({
 export async function deleteRepo(repoId: string): Promise<DeleteRepositoryResponse> {
   return requestJson<DeleteRepositoryResponse>(
     `/api/repos/${encodeURIComponent(repoId)}`,
-    { method: "DELETE" }
+    { method: "DELETE", headers: withAdminHeaders() }
   );
 }
 
@@ -366,7 +406,7 @@ export async function triggerEvalRun(
 ): Promise<EvalRunAcceptedResponse> {
   return requestJson<EvalRunAcceptedResponse>("/api/eval/run", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: withAdminHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify(payload),
   });
 }

@@ -3,14 +3,21 @@ import {
   Activity,
   BarChart3,
   Database,
+  KeyRound,
+  Lock,
   Moon,
   Search,
   SearchCode,
+  ShieldCheck,
   Sun,
+  X,
 } from "lucide-react";
 import {
+  ADMIN_KEY_CHANGED_EVENT,
   fetchHealth,
+  getStoredAdminKey,
   listRepos,
+  setStoredAdminKey,
   type HealthResponse,
   type RepositorySummary,
   type RetrievalStrategy,
@@ -61,8 +68,17 @@ export default function App() {
   const [selectedRepoId, setSelectedRepoId] = useState<string>("");
   const [strategy, setStrategy] = useState<RetrievalStrategy>("hybrid_rrf");
   const [pendingPrompt, setPendingPrompt] = useState<PendingAskPrompt | null>(null);
+  const [adminKey, setAdminKey] = useState<string>(getStoredAdminKey);
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminKeyDraft, setAdminKeyDraft] = useState("");
 
   const promptSeqRef = useRef(0);
+
+  useEffect(() => {
+    const syncAdminKey = () => setAdminKey(getStoredAdminKey());
+    window.addEventListener(ADMIN_KEY_CHANGED_EVENT, syncAdminKey);
+    return () => window.removeEventListener(ADMIN_KEY_CHANGED_EVENT, syncAdminKey);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -235,6 +251,37 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 md:mt-auto md:w-full md:flex-col md:gap-2">
+          {(health?.admin_required || Boolean(adminKey)) && (
+            <button
+              type="button"
+              data-testid="admin-key-toggle"
+              onClick={() => {
+                setAdminKeyDraft(adminKey);
+                setAdminModalOpen(true);
+              }}
+              aria-label="Configure admin API key"
+              title={
+                adminKey
+                  ? "Admin key unlocked in sessionStorage — click to manage"
+                  : "Public read/query mode — click to enter Admin API Key"
+              }
+              className={`flex items-center justify-center gap-1 rounded-xl border px-2 py-2 text-[11px] font-medium transition md:w-full md:flex-col md:gap-1 ${
+                adminKey
+                  ? "border-sage bg-sage-soft text-sage"
+                  : "border-warm bg-warm-soft text-warm hover:border-strong"
+              }`}
+            >
+              {adminKey ? (
+                <KeyRound className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Lock className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="hidden text-[10px] leading-none sm:inline">
+                {adminKey ? "Admin" : "Locked"}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setPaletteOpen(true)}
@@ -314,11 +361,116 @@ export default function App() {
               error={reposError}
               onRefresh={refreshRepos}
               onSelectForAsk={handleSelectForAsk}
+              localIngestionEnabled={health?.local_ingestion_enabled ?? true}
+              maxUploadBytes={health?.max_upload_bytes}
+              adminRequired={Boolean(health?.admin_required)}
+              hasAdminKey={Boolean(adminKey)}
+              onRequestAdminUnlock={() => {
+                setAdminKeyDraft(adminKey);
+                setAdminModalOpen(true);
+              }}
             />
           )}
-          {activeTab === "eval" && <EvalBenchmarksPage repos={repos} />}
+          {activeTab === "eval" && (
+            <EvalBenchmarksPage
+              repos={repos}
+              adminRequired={Boolean(health?.admin_required)}
+              hasAdminKey={Boolean(adminKey)}
+              onRequestAdminUnlock={() => {
+                setAdminKeyDraft(adminKey);
+                setAdminModalOpen(true);
+              }}
+            />
+          )}
         </div>
       </main>
+
+      {adminModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="admin-key-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-strong bg-elevated p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-5 w-5 text-sage" />
+                <h2 id="admin-key-modal-title" className="text-sm font-semibold text-ink">
+                  Admin API Key
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close admin key dialog"
+                onClick={() => setAdminModalOpen(false)}
+                className="rounded-lg p-1 text-ink-muted transition hover:bg-muted hover:text-ink"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-2 text-xs leading-relaxed text-ink-secondary">
+              Public visitors can explore repositories, benchmarks, and cited Q&amp;A freely.
+              Repository ingestion, deletion, and new eval sweeps require the{" "}
+              <code className="font-mono text-ink">ADMIN_API_KEY</code> stored in your browser
+              session.
+            </p>
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                setStoredAdminKey(adminKeyDraft);
+                setAdminModalOpen(false);
+              }}
+              className="mt-4 space-y-3"
+            >
+              <div>
+                <label
+                  htmlFor="admin-api-key-input"
+                  className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
+                >
+                  X-API-Key
+                </label>
+                <input
+                  id="admin-api-key-input"
+                  type="password"
+                  value={adminKeyDraft}
+                  onChange={(event) => setAdminKeyDraft(event.target.value)}
+                  placeholder="Enter admin API key"
+                  className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStoredAdminKey("");
+                    setAdminKeyDraft("");
+                    setAdminModalOpen(false);
+                  }}
+                  className="rounded-xl border border-subtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary transition hover:border-terracotta hover:text-terracotta"
+                >
+                  Clear Key
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAdminModalOpen(false)}
+                    className="rounded-xl border border-subtle bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary transition hover:border-strong hover:text-ink"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-sage px-4 py-1.5 text-xs font-semibold text-elevated shadow-sm transition hover:opacity-90"
+                  >
+                    Save Key
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       <CommandPalette
         open={paletteOpen}

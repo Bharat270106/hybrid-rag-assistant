@@ -2,13 +2,17 @@ import hashlib
 import io
 import os
 import re
+import shutil
 import stat
 import subprocess
+import tempfile
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
+
+import httpx
 
 IGNORED_DIRS: frozenset[str] = frozenset(
     {
@@ -198,6 +202,122 @@ def validate_git_branch(branch: str | None) -> str | None:
     ):
         raise ValueError(f"Invalid git branch name: {branch!r}")
     return cleaned
+
+
+_GITHUB_ZIPBALL_ALLOWED_SUFFIXES = (".github.com", ".githubusercontent.com")
+_GITHUB_ZIPBALL_ALLOWED_HOSTS = frozenset(
+    {"github.com", "api.github.com", "codeload.github.com"}
+)
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _is_allowed_github_download_host(hostname: str | None) -> bool:
+    host = (hostname or "").lower()
+    if host in _GITHUB_ZIPBALL_ALLOWED_HOSTS:
+        return True
+    return any(host.endswith(suffix) for suffix in _GITHUB_ZIPBALL_ALLOWED_SUFFIXES)
+
+
+def parse_github_owner_repo(url: str) -> tuple[str, str]:
+    """Extract normalized (owner, repo) from a validated GitHub HTTPS URL."""
+    safe_url = validate_github_url(url)
+    path_parts = [part for part in urlparse(safe_url).path.split("/") if part]
+    owner = path_parts[0]
+    repo = path_parts[1]
+    repo = repo.removesuffix(".git")
+    if not owner or not repo:
+        raise ValueError("GitHub URL must include owner and repository name")
+    return owner, repo
+
+
+def download_github_zipball(
+    url: str,
+    branch: str | None,
+    dest: Path,
+    *,
+    max_bytes: int = 50 * 1024 * 1024,
+    max_files: int = 5000,
+    transport: httpx.BaseTransport | None = None,
+) -> str | None:
+    """Download and safely extract a public GitHub repository zipball without git CLI."""
+    owner, repo = parse_github_owner_repo(url)
+    safe_branch = validate_git_branch(branch)
+
+    zip_url = f"https://api.github.com/repos/{quote(owner, safe='')}/{quote(repo, safe='')}/zipball"
+    if safe_branch is not None:
+        zip_url = f"{zip_url}/{quote(safe_branch, safe='/')}"
+
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "hybrid-rag-assistant",
+    }
+
+    raw_bytes = b""
+    current_url = zip_url
+    with httpx.Client(
+        timeout=60.0,
+        follow_redirects=False,
+        transport=transport,
+    ) as client:
+        for _ in range(6):
+            parsed_cur = urlparse(current_url)
+            if parsed_cur.scheme != "https" or not _is_allowed_github_download_host(
+                parsed_cur.hostname
+            ):
+                raise RuntimeError(
+                    f"Refused non-GitHub redirect target: {parsed_cur.hostname or current_url}"
+                )
+            with client.stream("GET", current_url, headers=headers) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise RuntimeError("GitHub zipball redirect missing Location header")
+                    current_url = location
+                    continue
+                if response.status_code >= 400:
+                    raise RuntimeError(
+                        f"GitHub zipball download failed with HTTP {response.status_code}"
+                    )
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in response.iter_bytes(65_536):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise UploadTooLargeError(
+                            f"Repository archive exceeds maximum size of {max_bytes} bytes"
+                        )
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+                break
+        else:
+            raise RuntimeError("Exceeded maximum redirects while downloading GitHub zipball")
+
+    commit_sha: str | None = None
+    with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+        comment_text = zf.comment.decode("ascii", errors="ignore").strip().lower()
+        if _SHA40_RE.match(comment_text):
+            commit_sha = comment_text
+
+    dest_resolved = dest.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rag-zip-stage-") as stage_dir:
+        stage_path = Path(stage_dir)
+        extract_zip_safely(
+            raw_bytes,
+            stage_path,
+            max_bytes=max_bytes,
+            max_files=max_files,
+        )
+        entries = list(stage_path.iterdir())
+        source_root = entries[0] if len(entries) == 1 and entries[0].is_dir() else stage_path
+        if commit_sha is None and source_root != stage_path:
+            maybe_sha = source_root.name.rsplit("-", 1)[-1].lower()
+            if re.fullmatch(r"[0-9a-f]{7,40}", maybe_sha):
+                commit_sha = maybe_sha
+        for child in source_root.iterdir():
+            shutil.move(str(child), str(dest_resolved / child.name))
+
+    return commit_sha
 
 
 def clone_github_repo(url: str, branch: str | None, dest: Path) -> str:

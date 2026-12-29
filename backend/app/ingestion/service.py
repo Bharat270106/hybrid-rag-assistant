@@ -10,7 +10,12 @@ from uuid import UUID, uuid4
 from app.core.config import Settings
 from app.db.pool import Database, assert_schema_dimension_matches
 from app.ingestion.chunker import ChunkRecord, chunk_file
-from app.ingestion.loader import LoadedFile, clone_github_repo, load_local_directory
+from app.ingestion.loader import (
+    LoadedFile,
+    clone_github_repo,
+    download_github_zipball,
+    load_local_directory,
+)
 from app.providers.base import EmbeddingProvider
 
 logger = logging.getLogger(__name__)
@@ -468,7 +473,16 @@ class IngestionService:
                 logger.info("Skipping GitHub clone for deleted repository %s", repo_id)
                 await asyncio.to_thread(_rmtree_ignore_errors, clone_dir)
                 return
-            commit_sha = await asyncio.to_thread(clone_github_repo, url, branch, clone_dir)
+            if shutil.which("git"):
+                commit_sha = await asyncio.to_thread(clone_github_repo, url, branch, clone_dir)
+            else:
+                commit_sha = await asyncio.to_thread(
+                    download_github_zipball,
+                    url,
+                    branch,
+                    clone_dir,
+                    max_files=self._settings.max_upload_files,
+                )
         except Exception as exc:
             await self._mark_failed(repo_id, str(exc))
             await asyncio.to_thread(_rmtree_ignore_errors, clone_dir)

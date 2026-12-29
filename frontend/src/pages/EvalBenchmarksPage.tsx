@@ -7,6 +7,8 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  Search,
+  X,
 } from "lucide-react";
 import {
   extractEvalMetadata,
@@ -31,16 +33,16 @@ const CHUNK_SIZE_OPTIONS = [256, 512, 1024];
 const STRATEGY_OPTIONS: RetrievalStrategy[] = ["bm25", "vector", "hybrid_rrf"];
 
 const STATUS_BADGE: Record<string, string> = {
-  completed: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
-  running: "border-sky-500/40 bg-sky-500/10 text-sky-300",
-  pending: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-  failed: "border-rose-500/40 bg-rose-500/10 text-rose-300",
+  completed: "border-sage bg-sage-soft text-sage",
+  running: "border-vector bg-vector-soft text-vector",
+  pending: "border-warm bg-warm-soft text-warm",
+  failed: "border-terracotta bg-terracotta-soft text-terracotta",
 };
 
 const STRATEGY_BADGE: Record<string, string> = {
-  bm25: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-  vector: "border-sky-500/30 bg-sky-500/10 text-sky-300",
-  hybrid_rrf: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+  bm25: "border-warm bg-warm-soft text-warm",
+  vector: "border-vector bg-vector-soft text-vector",
+  hybrid_rrf: "border-sage bg-sage-soft text-sage",
 };
 
 function formatPercent(value: number): string {
@@ -59,6 +61,10 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
   const [loadingRuns, setLoadingRuns] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showPerQuery, setShowPerQuery] = useState(false);
+
+  const [querySearch, setQuerySearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [strategyFilter, setStrategyFilter] = useState("all");
 
   const [targetRepoId, setTargetRepoId] = useState<string>("");
   const [repoChunkSizes, setRepoChunkSizes] = useState<number[] | null>(null);
@@ -115,6 +121,12 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
     [runs, selectedRunId]
   );
   const selectedRunStatus = selectedRun?.status;
+
+  useEffect(() => {
+    setQuerySearch("");
+    setCategoryFilter("all");
+    setStrategyFilter("all");
+  }, [selectedRunId]);
 
   useEffect(() => {
     setSelectedDetail(null);
@@ -254,17 +266,67 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
 
   const perQueryResults = currentDetail?.per_query_results ?? [];
 
+  const availableCategories = useMemo(() => {
+    const categories = new Set<string>();
+    for (const item of perQueryResults) {
+      if (item.category && item.category.trim()) {
+        categories.add(item.category.trim());
+      }
+    }
+    return Array.from(categories).sort((a, b) => a.localeCompare(b));
+  }, [perQueryResults]);
+
+  const availableStrategies = useMemo(() => {
+    const present = new Set<string>(STRATEGY_OPTIONS);
+    for (const item of perQueryResults) {
+      if (item.strategy) present.add(item.strategy);
+    }
+    return [
+      ...STRATEGY_OPTIONS.filter((s) => present.has(s)),
+      ...Array.from(present)
+        .filter((s) => !STRATEGY_OPTIONS.includes(s as RetrievalStrategy))
+        .sort((a, b) => a.localeCompare(b)),
+    ];
+  }, [perQueryResults]);
+
+  const filteredPerQueryResults = useMemo(() => {
+    const needle = querySearch.trim().toLowerCase();
+    return perQueryResults.filter((item) => {
+      if (categoryFilter !== "all" && (item.category ?? "").trim() !== categoryFilter) {
+        return false;
+      }
+      if (strategyFilter !== "all" && item.strategy !== strategyFilter) {
+        return false;
+      }
+      if (!needle) return true;
+      return (
+        item.question.toLowerCase().includes(needle) ||
+        item.query_id.toLowerCase().includes(needle) ||
+        (item.category ?? "").toLowerCase().includes(needle)
+      );
+    });
+  }, [perQueryResults, querySearch, categoryFilter, strategyFilter]);
+
+  const hasActivePerQueryFilters =
+    querySearch.trim().length > 0 || categoryFilter !== "all" || strategyFilter !== "all";
+
+  const clearPerQueryFilters = () => {
+    setQuerySearch("");
+    setCategoryFilter("all");
+    setStrategyFilter("all");
+  };
+
   return (
     <div className="space-y-6">
       {/* Trigger Benchmark Bar */}
-      <section className="rounded-xl border border-slate-800 bg-slate-900/80 p-5 shadow-lg shadow-black/20">
+      <section className="rounded-2xl border border-subtle bg-elevated p-5 shadow-sm">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <BarChart3 className="h-4 w-4 text-emerald-400" />
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-ink">
+              <BarChart3 className="h-4 w-4 text-sage" />
               Evaluation Benchmark Suite
             </h2>
-            <p className="text-xs text-slate-400">
+            <p className="text-xs text-ink-secondary">
               Runs the 3×3 chunk size × retrieval strategy matrix and records Recall@5, Recall@10,
               MRR@10, p50/p95 latency, and hallucination rate.
             </p>
@@ -274,7 +336,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
             <button
               type="button"
               onClick={() => void refreshRuns()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-300 transition hover:border-slate-600 hover:text-slate-100"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-subtle bg-canvas px-3 py-2 text-xs font-medium text-ink-secondary transition hover:border-strong hover:text-ink"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingRuns ? "animate-spin" : ""}`} />
               Refresh
@@ -289,7 +351,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                   !chunkSizes.every((size) => repoChunkSizes.includes(size)))
               }
               onClick={() => void handleTriggerRun()}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+              className="inline-flex items-center gap-2 rounded-xl border border-sage bg-sage px-4 py-2 text-sm font-semibold text-canvas transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {triggering ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -301,11 +363,11 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
           </div>
         </div>
 
-        <div className="mt-4 grid gap-4 border-t border-slate-800 pt-4 md:grid-cols-12">
+        <div className="mt-4 grid gap-4 border-t border-subtle pt-4 md:grid-cols-12">
           <div className="md:col-span-3">
             <label
               htmlFor="eval-repo-select"
-              className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+              className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
             >
               Target Corpus
             </label>
@@ -313,7 +375,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
               id="eval-repo-select"
               value={targetRepoId}
               onChange={(event) => handleTargetRepoChange(event.target.value)}
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
+              className="w-full rounded-xl border border-subtle bg-canvas px-3 py-1.5 text-xs text-ink outline-none transition focus:border-sage"
             >
               <option value="">Default eval corpus (40 Q&amp;A)</option>
               {readyRepos.map((repo) => (
@@ -325,7 +387,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
           </div>
 
           <div className="md:col-span-3">
-            <span className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            <span className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
               Chunk Sizes
             </span>
             <div className="flex flex-wrap gap-1.5">
@@ -336,12 +398,12 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                 return (
                   <label
                     key={size}
-                    className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition ${
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
                       !isIndexed
-                        ? "cursor-not-allowed border-slate-800 bg-slate-950/50 text-slate-600 opacity-60"
+                        ? "cursor-not-allowed border-subtle bg-surface text-ink-muted opacity-55"
                         : isChecked
-                          ? "cursor-pointer border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                          : "cursor-pointer border-slate-700 bg-slate-950 text-slate-400"
+                          ? "cursor-pointer border-sage bg-sage-soft text-sage"
+                          : "cursor-pointer border-subtle bg-canvas text-ink-secondary hover:border-strong"
                     }`}
                     title={
                       !isIndexed
@@ -354,7 +416,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                       checked={isChecked}
                       disabled={!isIndexed || loadingRepoSizes}
                       onChange={() => toggleChunkSize(size)}
-                      className="accent-emerald-500"
+                      style={{ accentColor: "var(--accent-primary)" }}
                     />
                     {size}
                   </label>
@@ -362,7 +424,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
               })}
             </div>
             {targetRepoId && (
-              <p className="mt-1 font-mono text-[10px] text-slate-500">
+              <p className="mt-1 font-mono text-[10px] text-ink-muted">
                 {loadingRepoSizes
                   ? "Loading indexed sizes…"
                   : repoSizesError
@@ -375,24 +437,24 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
           </div>
 
           <div className="md:col-span-3">
-            <span className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            <span className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
               Strategies
             </span>
             <div className="flex flex-wrap gap-1.5">
               {STRATEGY_OPTIONS.map((strategy) => (
                 <label
                   key={strategy}
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition ${
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 font-mono text-[11px] transition ${
                     strategies.includes(strategy)
-                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                      : "border-slate-700 bg-slate-950 text-slate-400"
+                      ? "border-sage bg-sage-soft text-sage"
+                      : "border-subtle bg-canvas text-ink-secondary hover:border-strong"
                   }`}
                 >
                   <input
                     type="checkbox"
                     checked={strategies.includes(strategy)}
                     onChange={() => toggleStrategy(strategy)}
-                    className="accent-emerald-500"
+                    style={{ accentColor: "var(--accent-primary)" }}
                   />
                   {strategy}
                 </label>
@@ -404,7 +466,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
             <div>
               <label
                 htmlFor="eval-judge-select"
-                className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+                className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
               >
                 Judge
               </label>
@@ -412,7 +474,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                 id="eval-judge-select"
                 value={judgeMode}
                 onChange={(event) => setJudgeMode(event.target.value as JudgeMode)}
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-subtle bg-canvas px-2 py-1.5 font-mono text-[11px] text-ink outline-none transition focus:border-sage"
               >
                 <option value="deterministic">determ.</option>
                 <option value="llm">llm</option>
@@ -421,7 +483,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
             <div>
               <label
                 htmlFor="eval-top-k"
-                className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+                className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
               >
                 Top-K
               </label>
@@ -434,13 +496,13 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                 onChange={(event) =>
                   setTopK(Math.max(10, Math.min(50, Number(event.target.value) || 10)))
                 }
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-subtle bg-canvas px-2 py-1.5 font-mono text-[11px] text-ink outline-none transition focus:border-sage"
               />
             </div>
             <div>
               <label
                 htmlFor="eval-rrf-k"
-                className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-400"
+                className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
               >
                 RRF k
               </label>
@@ -452,14 +514,14 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                 onChange={(event) =>
                   setRrfK(Math.max(0, Number(event.target.value) || 0))
                 }
-                className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-emerald-500"
+                className="w-full rounded-lg border border-subtle bg-canvas px-2 py-1.5 font-mono text-[11px] text-ink outline-none transition focus:border-sage"
               />
             </div>
           </div>
         </div>
 
         {error && (
-          <div className="mt-4 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+          <div className="mt-4 flex items-center gap-2 rounded-xl border border-terracotta bg-terracotta-soft px-3 py-2 text-xs text-terracotta">
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{error}</span>
           </div>
@@ -468,13 +530,13 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
 
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Run History Sidebar */}
-        <aside className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80 lg:col-span-3">
-          <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-4 py-2.5">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+        <aside className="overflow-hidden rounded-2xl border border-subtle bg-elevated shadow-sm lg:col-span-3">
+          <header className="flex items-center justify-between border-b border-subtle bg-surface px-4 py-2.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-ink">
               Run History
             </h3>
             {hasActiveRuns && (
-              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-sky-300">
+              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-vector">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 polling
               </span>
@@ -482,16 +544,16 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
           </header>
 
           {runs.length === 0 ? (
-            <div className="px-4 py-8 text-center text-xs text-slate-500">
+            <div className="px-4 py-8 text-center text-xs text-ink-muted">
               {loadingRuns ? "Loading runs…" : "No evaluation runs yet."}
             </div>
           ) : (
-            <ul className="divide-y divide-slate-800/80">
+            <ul className="divide-y divide-subtle">
               {runs.map((run) => {
                 const isSelected = run.run_id === selectedRunId;
                 const badgeClass =
                   STATUS_BADGE[run.status] ??
-                  "border-slate-700 bg-slate-800 text-slate-300";
+                  "border-subtle bg-surface text-ink-secondary";
                 const isActive =
                   run.status === "pending" || run.status === "running";
 
@@ -502,12 +564,12 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                       onClick={() => setSelectedRunId(run.run_id)}
                       className={`w-full px-4 py-3 text-left transition ${
                         isSelected
-                          ? "bg-emerald-500/10 ring-1 ring-inset ring-emerald-500/30"
-                          : "hover:bg-slate-800/50"
+                          ? "bg-sage-soft ring-1 ring-inset ring-sage"
+                          : "hover:bg-surface"
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-xs font-medium text-slate-100">
+                        <span className="font-mono text-xs font-medium text-ink">
                           {run.run_id.slice(0, 8)}
                         </span>
                         <span
@@ -517,10 +579,10 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                           {run.status}
                         </span>
                       </div>
-                      <div className="mt-1 truncate text-[11px] text-slate-400">
+                      <div className="mt-1 truncate text-[11px] text-ink-secondary">
                         {run.dataset_name} · {run.judge_mode}
                       </div>
-                      <div className="mt-0.5 font-mono text-[10px] text-slate-600">
+                      <div className="mt-0.5 font-mono text-[10px] text-ink-muted">
                         {new Date(run.created_at).toLocaleString()}
                       </div>
                     </button>
@@ -534,42 +596,42 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
         {/* Matrix + Charts */}
         <div className="space-y-6 lg:col-span-9">
           {!selectedRun ? (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 px-6 py-16 text-center text-sm text-slate-500">
+            <div className="rounded-2xl border border-subtle bg-surface px-6 py-16 text-center text-sm text-ink-muted">
               Trigger a benchmark run to compare retrieval strategies and chunk sizes.
             </div>
           ) : selectedRun.status === "pending" || selectedRun.status === "running" ? (
-            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-sky-500/30 bg-sky-500/5 px-6 py-16 text-center">
-              <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-              <p className="text-sm font-medium text-sky-200">
+            <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-vector bg-vector-soft px-6 py-16 text-center">
+              <Loader2 className="h-6 w-6 animate-spin text-vector" />
+              <p className="text-sm font-medium text-ink">
                 Benchmark run {selectedRun.run_id.slice(0, 8)} is {selectedRun.status}…
               </p>
-              <p className="text-xs text-slate-400">
+              <p className="text-xs text-ink-secondary">
                 Automatically polling for completion every 2 seconds.
               </p>
             </div>
           ) : selectedRun.status === "failed" ? (
-            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-5">
-              <div className="flex items-center gap-2 text-sm font-semibold text-rose-200">
-                <AlertCircle className="h-4 w-4 text-rose-400" />
+            <div className="rounded-2xl border border-terracotta bg-terracotta-soft p-5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-terracotta">
+                <AlertCircle className="h-4 w-4 text-terracotta" />
                 Benchmark run failed
               </div>
-              <p className="mt-2 font-mono text-xs text-rose-300">
+              <p className="mt-2 font-mono text-xs text-ink-secondary">
                 {selectedRun.error_message || "Unknown error"}
               </p>
             </div>
           ) : (
             <>
               {/* Matrix Table */}
-              <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80 shadow-lg shadow-black/20">
-                <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900 px-5 py-3">
+              <section className="overflow-hidden rounded-2xl border border-subtle bg-elevated shadow-sm">
+                <header className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle bg-surface px-5 py-3">
                   <div>
-                    <h3 className="text-sm font-semibold text-slate-100">
+                    <h3 className="text-sm font-semibold text-ink">
                       Benchmark Matrix —{" "}
-                      <span className="font-mono text-emerald-300">
+                      <span className="font-mono text-sage">
                         {selectedRun.run_id.slice(0, 8)}
                       </span>
                     </h3>
-                    <p className="font-mono text-[11px] text-slate-400">
+                    <p className="font-mono text-[11px] text-ink-muted">
                       {selectedRun.dataset_name} · judge: {selectedRun.judge_mode}
                       {metadata?.query_count !== undefined &&
                         ` · ${String(metadata.query_count)} queries`}
@@ -577,7 +639,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                         ` · ${metadata.embedding_model}`}
                     </p>
                   </div>
-                  <span className="rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 font-mono text-[11px] text-emerald-300">
+                  <span className="rounded-full border border-sage bg-sage-soft px-2.5 py-0.5 font-mono text-[11px] text-sage">
                     {summaryRows.length} rows
                   </span>
                 </header>
@@ -588,7 +650,7 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                     className="w-full border-collapse text-left text-xs"
                   >
                     <thead>
-                      <tr className="border-b border-slate-800 bg-slate-950/60 font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                      <tr className="border-b border-subtle bg-canvas font-mono text-[11px] uppercase tracking-wider text-ink-muted">
                         <th className="px-4 py-2.5 font-medium">Chunk Size</th>
                         <th className="px-4 py-2.5 font-medium">Strategy</th>
                         <th className="px-4 py-2.5 text-right font-medium">Recall@5</th>
@@ -599,43 +661,43 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
                         <th className="px-4 py-2.5 text-right font-medium">Hallucination Rate</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-800/80">
+                    <tbody className="divide-y divide-subtle">
                       {summaryRows.map((row) => {
                         const stratBadge =
                           STRATEGY_BADGE[row.strategy] ??
-                          "border-slate-700 bg-slate-800 text-slate-300";
+                          "border-subtle bg-surface text-ink-secondary";
                         return (
                           <tr
                             key={`${row.chunk_size}-${row.strategy}`}
                             data-testid={`eval-row-${row.chunk_size}-${row.strategy}`}
-                            className="hover:bg-slate-800/40"
+                            className="transition-colors hover:bg-surface"
                           >
-                            <td className="px-4 py-2.5 font-mono tabular-nums text-slate-200">
+                            <td className="px-4 py-2.5 font-mono tabular-nums text-ink">
                               {row.chunk_size}
                             </td>
                             <td className="px-4 py-2.5">
                               <span
-                                className={`rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${stratBadge}`}
+                                className={`rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${stratBadge}`}
                               >
                                 {row.strategy}
                               </span>
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-100">
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-ink">
                               {formatPercent(row.recall_at_5)}
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-100">
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-ink">
                               {formatPercent(row.recall_at_10)}
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-300">
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums font-medium text-sage">
                               {row.mrr_at_10.toFixed(4)}
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-300">
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-ink-secondary">
                               {row.latency_p50_ms.toFixed(1)} ms
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-300">
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-ink-secondary">
                               {row.latency_p95_ms.toFixed(1)} ms
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-amber-300">
+                            <td className="px-4 py-2.5 text-right font-mono tabular-nums text-warm">
                               {formatPercent(row.hallucination_rate)}
                             </td>
                           </tr>
@@ -651,65 +713,155 @@ export default function EvalBenchmarksPage({ repos }: EvalBenchmarksPageProps) {
 
               {/* Collapsible Per-Query Inspector */}
               {perQueryResults.length > 0 && (
-                <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80">
+                <section className="overflow-hidden rounded-2xl border border-subtle bg-elevated shadow-sm">
                   <button
                     type="button"
                     onClick={() => setShowPerQuery((prev) => !prev)}
-                    className="flex w-full items-center justify-between px-5 py-3 text-left text-xs font-semibold uppercase tracking-wider text-slate-300 transition hover:bg-slate-800/50"
+                    aria-expanded={showPerQuery}
+                    className="flex w-full items-center justify-between bg-surface px-5 py-3 text-left text-xs font-semibold uppercase tracking-wider text-ink transition hover:bg-muted"
                   >
                     <span>Per-Query Results ({perQueryResults.length})</span>
                     {showPerQuery ? (
-                      <ChevronDown className="h-4 w-4 text-slate-400" />
+                      <ChevronDown className="h-4 w-4 text-ink-muted" />
                     ) : (
-                      <ChevronRight className="h-4 w-4 text-slate-400" />
+                      <ChevronRight className="h-4 w-4 text-ink-muted" />
                     )}
                   </button>
+
                   {showPerQuery && (
-                    <div className="max-h-96 overflow-auto border-t border-slate-800">
-                      <table className="w-full border-collapse text-left text-xs">
-                        <thead>
-                          <tr className="sticky top-0 border-b border-slate-800 bg-slate-950 font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                            <th className="px-4 py-2">Query</th>
-                            <th className="px-3 py-2">Config</th>
-                            <th className="px-3 py-2 text-right">R@5</th>
-                            <th className="px-3 py-2 text-right">MRR@10</th>
-                            <th className="px-3 py-2 text-right">Latency</th>
-                            <th className="px-3 py-2 text-right">Halluc.</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/70">
-                          {perQueryResults.map((item, idx) => (
-                            <tr
-                              key={`${item.query_id}-${item.chunk_size}-${item.strategy}-${idx}`}
-                              className="hover:bg-slate-800/30"
-                            >
-                              <td className="max-w-md px-4 py-2 text-slate-200">
-                                <div className="truncate" title={item.question}>
-                                  {item.question}
-                                </div>
-                                <div className="font-mono text-[10px] text-slate-500">
-                                  {item.query_id} · hits: [{item.hit_ranks.join(", ") || "none"}]
-                                </div>
-                              </td>
-                              <td className="px-3 py-2 font-mono text-[11px] text-slate-400">
-                                {item.chunk_size} / {item.strategy}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums">
-                                {formatPercent(item.recall_at_5)}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums text-emerald-300">
-                                {item.mrr_at_10.toFixed(3)}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-300">
-                                {item.retrieval_ms.toFixed(1)} ms
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono tabular-nums text-amber-300">
-                                {formatPercent(item.hallucination_rate)}
-                              </td>
-                            </tr>
+                    <div className="border-t border-subtle">
+                      {/* Filter Toolbar */}
+                      <div className="flex flex-wrap items-center gap-2 border-b border-subtle bg-canvas px-4 py-3">
+                        <div className="relative min-w-[200px] flex-1">
+                          <Search
+                            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
+                            aria-hidden="true"
+                          />
+                          <input
+                            type="search"
+                            value={querySearch}
+                            onChange={(event) => setQuerySearch(event.target.value)}
+                            placeholder="Filter queries"
+                            aria-label="Filter queries"
+                            className="w-full rounded-lg border border-subtle bg-elevated py-1.5 pl-8 pr-3 text-xs text-ink placeholder:text-ink-muted outline-none transition focus:border-sage"
+                          />
+                        </div>
+
+                        <select
+                          value={categoryFilter}
+                          onChange={(event) => setCategoryFilter(event.target.value)}
+                          aria-label="Filter by category"
+                          className="rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 text-xs text-ink outline-none transition focus:border-sage"
+                        >
+                          <option value="all">All categories</option>
+                          {availableCategories.map((category) => (
+                            <option key={category} value={category}>
+                              {category}
+                            </option>
                           ))}
-                        </tbody>
-                      </table>
+                        </select>
+
+                        <select
+                          value={strategyFilter}
+                          onChange={(event) => setStrategyFilter(event.target.value)}
+                          aria-label="Filter by strategy"
+                          className="rounded-lg border border-subtle bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink outline-none transition focus:border-sage"
+                        >
+                          <option value="all">All strategies</option>
+                          {availableStrategies.map((strategy) => (
+                            <option key={strategy} value={strategy}>
+                              {strategy}
+                            </option>
+                          ))}
+                        </select>
+
+                        <button
+                          type="button"
+                          onClick={clearPerQueryFilters}
+                          disabled={!hasActivePerQueryFilters}
+                          className="inline-flex items-center gap-1 rounded-lg border border-subtle bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition hover:border-strong hover:text-ink disabled:cursor-not-allowed disabled:opacity-45"
+                        >
+                          <X className="h-3 w-3" />
+                          Clear filters
+                        </button>
+
+                        <span className="ml-auto font-mono text-[11px] tabular-nums text-ink-muted">
+                          Showing {filteredPerQueryResults.length} of {perQueryResults.length}
+                        </span>
+                      </div>
+
+                      {filteredPerQueryResults.length === 0 ? (
+                        <div className="bg-elevated px-6 py-10 text-center text-xs text-ink-muted">
+                          No queries match the current filters
+                        </div>
+                      ) : (
+                        <div className="max-h-96 overflow-auto">
+                          <table className="w-full border-collapse text-left text-xs">
+                            <thead>
+                              <tr className="sticky top-0 border-b border-subtle bg-surface font-mono text-[10px] uppercase tracking-wider text-ink-muted">
+                                <th className="px-4 py-2 font-medium">Query</th>
+                                <th className="px-3 py-2 font-medium">Config</th>
+                                <th className="px-3 py-2 text-right font-medium">R@5</th>
+                                <th className="px-3 py-2 text-right font-medium">MRR@10</th>
+                                <th className="px-3 py-2 text-right font-medium">Latency</th>
+                                <th className="px-3 py-2 text-right font-medium">Halluc.</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-subtle">
+                              {filteredPerQueryResults.map((item, idx) => {
+                                const stratBadge =
+                                  STRATEGY_BADGE[item.strategy] ??
+                                  "border-subtle bg-surface text-ink-secondary";
+                                return (
+                                  <tr
+                                    key={`${item.query_id}-${item.chunk_size}-${item.strategy}-${idx}`}
+                                    className="transition-colors hover:bg-surface"
+                                  >
+                                    <td className="max-w-md px-4 py-2 text-ink">
+                                      <div className="truncate" title={item.question}>
+                                        {item.question}
+                                      </div>
+                                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-ink-muted">
+                                        <span>{item.query_id}</span>
+                                        {item.category && (
+                                          <span className="rounded border border-subtle bg-surface px-1.5 py-0.5 text-[10px] text-ink-secondary">
+                                            {item.category}
+                                          </span>
+                                        )}
+                                        <span>
+                                          · hits: [{item.hit_ranks.join(", ") || "none"}]
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-2">
+                                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-ink-secondary">
+                                        <span>{item.chunk_size}</span>
+                                        <span
+                                          className={`rounded border px-1.5 py-0.5 text-[10px] ${stratBadge}`}
+                                        >
+                                          {item.strategy}
+                                        </span>
+                                      </div>
+                                    </td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums text-ink">
+                                      {formatPercent(item.recall_at_5)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums font-medium text-sage">
+                                      {item.mrr_at_10.toFixed(3)}
+                                    </td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums text-ink-secondary">
+                                      {item.retrieval_ms.toFixed(1)} ms
+                                    </td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums text-warm">
+                                      {formatPercent(item.hallucination_rate)}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>

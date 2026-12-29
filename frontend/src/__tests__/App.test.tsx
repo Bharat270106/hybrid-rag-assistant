@@ -1666,4 +1666,270 @@ describe("HybridRAG Frontend", () => {
     const relativePaths = uploadedFiles.map((file) => file.name).sort();
     expect(relativePaths).toEqual(["my-folder/README.md", "my-folder/src/app.py"]);
   });
+
+  it("EvalCharts switches between All (4 charts) and single-metric zoomed view and shows hover/focus bar tooltip", async () => {
+    const user = userEvent.setup();
+    const initialRun = {
+      id: "run-chart-1",
+      run_id: "run-chart-1",
+      repo_id: "repo-1111",
+      dataset_name: "questions.jsonl",
+      judge_mode: "deterministic",
+      status: "completed",
+      error_message: null,
+      config: {
+        chunk_sizes: [256, 512, 1024],
+        strategies: ["bm25", "vector", "hybrid_rrf"],
+      },
+      summary: {
+        rows: nineRowSummary,
+        metadata: { query_count: 40 },
+      },
+      created_at: "2026-12-26T09:50:00Z",
+      completed_at: "2026-12-26T09:51:30Z",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") return jsonResponse([initialRun]);
+      if (url === "/api/eval/runs/run-chart-1" && method === "GET") {
+        return jsonResponse({ ...initialRun, per_query_results: [] });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^eval benchmarks$/i }));
+
+    const charts = await screen.findByTestId("eval-charts");
+    expect(within(charts).getAllByRole("img", { name: /comparison chart/i })).toHaveLength(4);
+
+    // Zoom into Recall@5
+    await user.click(within(charts).getByRole("tab", { name: /^recall@5$/i }));
+    expect(within(charts).getAllByRole("img", { name: /comparison chart/i })).toHaveLength(1);
+    expect(
+      within(charts).getByRole("img", { name: /recall@5 comparison chart/i })
+    ).toBeInTheDocument();
+
+    // Hovering a bar displays tooltip with exact chunk size, strategy, value, and BM25 delta
+    const hybridBar = within(charts).getByTestId("chart-bar-recall5-256-hybrid_rrf");
+    fireEvent.mouseEnter(hybridBar);
+    const tooltip = await within(charts).findByTestId("chart-tooltip");
+    expect(tooltip).toHaveTextContent(/256 tok/i);
+    expect(tooltip).toHaveTextContent(/hybrid rrf/i);
+    expect(tooltip).toHaveTextContent(/78\.0%/);
+    expect(tooltip).toHaveTextContent(/\+16\.0 pp vs BM25/i);
+
+    fireEvent.mouseLeave(hybridBar);
+    expect(within(charts).queryByTestId("chart-tooltip")).not.toBeInTheDocument();
+
+    // Focus/blur keyboard interaction works identically
+    fireEvent.focus(hybridBar);
+    expect(await within(charts).findByTestId("chart-tooltip")).toBeInTheDocument();
+    fireEvent.blur(hybridBar);
+    expect(within(charts).queryByTestId("chart-tooltip")).not.toBeInTheDocument();
+
+    // Switch to another single metric tab and verify only 1 chart renders
+    await user.click(within(charts).getByRole("tab", { name: /^p95 latency$/i }));
+    expect(within(charts).getAllByRole("img", { name: /comparison chart/i })).toHaveLength(1);
+    expect(
+      within(charts).getByRole("img", { name: /p95 latency \(ms\) comparison chart/i })
+    ).toBeInTheDocument();
+
+    // Switch back to All
+    await user.click(within(charts).getByRole("tab", { name: /^all$/i }));
+    expect(within(charts).getAllByRole("img", { name: /comparison chart/i })).toHaveLength(4);
+  });
+
+  it("EvalBenchmarksPage filters Per-Query Results by search, category, and strategy, clears filters, and resets on run change", async () => {
+    const user = userEvent.setup();
+
+    const perQueryRun1 = [
+      {
+        query_id: "q-01",
+        category: "auth",
+        chunk_size: 512,
+        strategy: "hybrid_rrf",
+        question: "How does token verification work?",
+        recall_at_5: 1,
+        recall_at_10: 1,
+        mrr_at_10: 1,
+        retrieval_ms: 12.4,
+        hallucination_rate: 0,
+        judge_mode: "deterministic",
+        total_claims: 2,
+        unsupported_claims: 0,
+        fabricated_citations: [],
+        hit_ranks: [1],
+        top_citations: ["src/auth.py:L10-L20"],
+        answer: "Token verification uses verify_token.",
+      },
+      {
+        query_id: "q-02",
+        category: "auth",
+        chunk_size: 512,
+        strategy: "bm25",
+        question: "How does token verification work?",
+        recall_at_5: 0.5,
+        recall_at_10: 1,
+        mrr_at_10: 0.5,
+        retrieval_ms: 5.1,
+        hallucination_rate: 0,
+        judge_mode: "deterministic",
+        total_claims: 1,
+        unsupported_claims: 0,
+        fabricated_citations: [],
+        hit_ranks: [2],
+        top_citations: ["src/auth.py:L10-L20"],
+        answer: "Uses verify_token.",
+      },
+      {
+        query_id: "q-03",
+        category: "billing",
+        chunk_size: 512,
+        strategy: "vector",
+        question: "Where are invoice totals calculated?",
+        recall_at_5: 1,
+        recall_at_10: 1,
+        mrr_at_10: 0.5,
+        retrieval_ms: 15.2,
+        hallucination_rate: 0.1,
+        judge_mode: "deterministic",
+        total_claims: 2,
+        unsupported_claims: 0,
+        fabricated_citations: [],
+        hit_ranks: [2],
+        top_citations: ["src/billing.py:L4-L18"],
+        answer: "Calculated in compute_total.",
+      },
+    ];
+
+    const perQueryRun2 = [
+      {
+        query_id: "q-99",
+        category: "routing",
+        chunk_size: 256,
+        strategy: "bm25",
+        question: "How are HTTP routes registered?",
+        recall_at_5: 1,
+        recall_at_10: 1,
+        mrr_at_10: 1,
+        retrieval_ms: 3.8,
+        hallucination_rate: 0,
+        judge_mode: "deterministic",
+        total_claims: 1,
+        unsupported_claims: 0,
+        fabricated_citations: [],
+        hit_ranks: [1],
+        top_citations: ["src/routes.py:L1-L12"],
+        answer: "Registered via router.add.",
+      },
+    ];
+
+    const run1 = {
+      id: "run-filter-1",
+      run_id: "run-filter-1",
+      repo_id: "repo-1111",
+      dataset_name: "questions.jsonl",
+      judge_mode: "deterministic",
+      status: "completed",
+      error_message: null,
+      config: {},
+      summary: { rows: nineRowSummary.slice(0, 3), metadata: { query_count: 3 } },
+      created_at: "2026-12-26T10:00:00Z",
+      completed_at: "2026-12-26T10:01:00Z",
+    };
+    const run2 = {
+      id: "run-filter-2",
+      run_id: "run-filter-2",
+      repo_id: "repo-1111",
+      dataset_name: "questions-v2.jsonl",
+      judge_mode: "deterministic",
+      status: "completed",
+      error_message: null,
+      config: {},
+      summary: { rows: nineRowSummary.slice(3, 4), metadata: { query_count: 1 } },
+      created_at: "2026-12-26T10:05:00Z",
+      completed_at: "2026-12-26T10:06:00Z",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") return jsonResponse([run1, run2]);
+      if (url === "/api/eval/runs/run-filter-1" && method === "GET") {
+        return jsonResponse({ ...run1, per_query_results: perQueryRun1 });
+      }
+      if (url === "/api/eval/runs/run-filter-2" && method === "GET") {
+        return jsonResponse({ ...run2, per_query_results: perQueryRun2 });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^eval benchmarks$/i }));
+
+    const drawerToggle = await screen.findByRole("button", { name: /per-query results \(3\)/i });
+    await user.click(drawerToggle);
+
+    const searchInput = await screen.findByLabelText(/filter queries/i);
+    const categorySelect = screen.getByLabelText(/filter by category/i);
+    const strategySelect = screen.getByLabelText(/filter by strategy/i);
+
+    expect(screen.getByText(/q-01/)).toBeInTheDocument();
+    expect(screen.getByText(/q-02/)).toBeInTheDocument();
+    expect(screen.getByText(/q-03/)).toBeInTheDocument();
+
+    // Filter by category = auth
+    await user.selectOptions(categorySelect, "auth");
+    expect(screen.getByText(/q-01/)).toBeInTheDocument();
+    expect(screen.getByText(/q-02/)).toBeInTheDocument();
+    expect(screen.queryByText(/q-03/)).not.toBeInTheDocument();
+
+    // Narrow further by strategy = hybrid_rrf
+    await user.selectOptions(strategySelect, "hybrid_rrf");
+    expect(screen.getByText(/q-01/)).toBeInTheDocument();
+    expect(screen.queryByText(/q-02/)).not.toBeInTheDocument();
+
+    // Search that matches nothing -> empty message
+    await user.type(searchInput, "nonexistent");
+    expect(screen.getByText(/no queries match the current filters/i)).toBeInTheDocument();
+
+    // Clear filters restores all 3
+    await user.click(screen.getByRole("button", { name: /clear filters/i }));
+    expect(searchInput).toHaveValue("");
+    expect(categorySelect).toHaveValue("all");
+    expect(strategySelect).toHaveValue("all");
+    expect(screen.getByText(/q-01/)).toBeInTheDocument();
+    expect(screen.getByText(/q-02/)).toBeInTheDocument();
+    expect(screen.getByText(/q-03/)).toBeInTheDocument();
+
+    // Apply filters again, then switch runs -> filters reset cleanly so run2 result is visible
+    await user.type(searchInput, "token");
+    await user.selectOptions(categorySelect, "auth");
+    await user.selectOptions(strategySelect, "hybrid_rrf");
+    expect(screen.getByText(/q-01/)).toBeInTheDocument();
+    expect(screen.queryByText(/q-03/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /questions-v2\.jsonl/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/q-99/)).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/filter queries/i)).toHaveValue("");
+    expect(screen.getByLabelText(/filter by category/i)).toHaveValue("all");
+    expect(screen.getByLabelText(/filter by strategy/i)).toHaveValue("all");
+  });
 });

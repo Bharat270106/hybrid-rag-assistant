@@ -1305,4 +1305,153 @@ describe("HybridRAG Frontend", () => {
       })
     ).not.toBeInTheDocument();
   });
+
+  it("keeps displayed answer labeled with previous successful strategy and query when compare re-run or new query fails", async () => {
+    const user = userEvent.setup();
+    let failNextQuery = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/query" && method === "POST") {
+        if (failNextQuery) {
+          return jsonResponse({ detail: "Vector backend timeout" }, 500);
+        }
+        const body = JSON.parse(String(init?.body)) as { strategy: string; query: string };
+        return jsonResponse({
+          answer: `[${body.strategy}] Stable answer for "${body.query}".`,
+          citations: sampleChunks,
+          retrieval_ms: 4.0,
+          generation_ms: 8.0,
+          total_ms: 12.0,
+          hallucination_check: {
+            judge_mode: "deterministic",
+            total_claims: 1,
+            unsupported_claims: 0,
+            fabricated_citations: [],
+            hallucination_rate: 0,
+          },
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    const queryBox = await screen.findByPlaceholderText(/ask a question/i);
+    await user.type(queryBox, "Initial query");
+    await user.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    expect(
+      await screen.findByText(/\[hybrid_rrf\] Stable answer for "Initial query"/i)
+    ).toBeInTheDocument();
+
+    const compareBar = screen.getByTestId("strategy-compare-bar");
+    const hybridBtn = within(compareBar).getByRole("button", { name: /hybrid rrf/i });
+    const bm25Btn = within(compareBar).getByRole("button", { name: /^bm25$/i });
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(bm25Btn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText(/comparing:/i)).toHaveTextContent("Comparing: Initial query");
+
+    // Fail BM25 compare re-run: displayed answer and active label must remain Hybrid RRF
+    failNextQuery = true;
+    await user.click(bm25Btn);
+    expect(await screen.findByText(/vector backend timeout/i)).toBeInTheDocument();
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(bm25Btn).toHaveAttribute("aria-pressed", "false");
+    expect(
+      screen.getByText(/\[hybrid_rrf\] Stable answer for "Initial query"/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/comparing:/i)).toHaveTextContent("Comparing: Initial query");
+
+    // Fail a brand new query: Comparing: caption must still reflect the displayed answer
+    await user.clear(queryBox);
+    await user.type(queryBox, "Failing second query");
+    await user.click(screen.getByRole("button", { name: /^ask$/i }));
+    expect(await screen.findByText(/vector backend timeout/i)).toBeInTheDocument();
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText(/comparing:/i)).toHaveTextContent("Comparing: Initial query");
+  });
+
+  it("closes SourceViewer drawer and ignores in-flight file fetch when switching repos via Command Palette before any query", async () => {
+    const user = userEvent.setup();
+    const otherRepo: RepositorySummary = {
+      ...sampleRepo,
+      id: "repo-other-2222",
+      name: "payments-api",
+    };
+    let resolveFileFetch: ((value: Response) => void) | null = null;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") {
+        return jsonResponse([sampleRepo, otherRepo]);
+      }
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({
+          ...sampleRepo,
+          chunk_sizes: [512],
+          files: [
+            {
+              file_path: "src/auth.py",
+              language: "python",
+              line_count: 25,
+              content_hash: "hash-a",
+            },
+          ],
+        });
+      }
+      if (url === "/api/repos/repo-other-2222" && method === "GET") {
+        return jsonResponse({ ...otherRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url.startsWith("/api/repos/repo-1111/file?path=")) {
+        return await new Promise<Response>((resolve) => {
+          resolveFileFetch = resolve;
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // Open a quick file chip BEFORE running any query
+    const quickFileChip = await screen.findByRole("button", { name: "src/auth.py" });
+    await user.click(quickFileChip);
+
+    const viewer = await screen.findByTestId("source-viewer");
+    expect(within(viewer).getByText(/loading source file/i)).toBeInTheDocument();
+
+    // Switch repositories externally via Command Palette
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("command-palette");
+    await user.click(within(palette).getByRole("option", { name: /payments-api/i }));
+
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
+
+    // In-flight file response from previous repo must not reopen the drawer
+    await act(async () => {
+      resolveFileFetch?.(
+        jsonResponse({
+          repo_id: "repo-1111",
+          file_path: "src/auth.py",
+          language: "python",
+          line_count: 25,
+          content_hash: "hash-a",
+          raw_content: sampleFileLines,
+        })
+      );
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
+  });
 });

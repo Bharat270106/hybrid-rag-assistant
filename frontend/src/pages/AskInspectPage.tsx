@@ -46,6 +46,12 @@ interface QueryExecutionContext {
   judgeMode: JudgeMode;
 }
 
+interface DisplayedResult {
+  response: QueryResponse;
+  strategy: RetrievalStrategy;
+  ctx: QueryExecutionContext;
+}
+
 interface CachedStrategyResult {
   response: QueryResponse;
   rrfK: number;
@@ -219,13 +225,15 @@ export default function AskInspectPage({
   const [judgeMode, setJudgeMode] = useState<JudgeMode>("deterministic");
   const [queryText, setQueryText] = useState("");
   const [queryLoading, setQueryLoading] = useState(false);
+  const [loadingStrategy, setLoadingStrategy] = useState<RetrievalStrategy | null>(null);
   const [queryError, setQueryError] = useState<string | null>(null);
-  const [result, setResult] = useState<QueryResponse | null>(null);
-  const [resultRrfK, setResultRrfK] = useState<number>(60);
-  const [lastSubmittedQuery, setLastSubmittedQuery] = useState<string>("");
-  const [activeResultStrategy, setActiveResultStrategy] =
-    useState<RetrievalStrategy>("hybrid_rrf");
+  const [displayedResult, setDisplayedResult] = useState<DisplayedResult | null>(null);
   const [cachedStrategies, setCachedStrategies] = useState<RetrievalStrategy[]>([]);
+
+  const result = displayedResult?.response ?? null;
+  const resultRrfK = displayedResult?.ctx.rrfK ?? 60;
+  const lastSubmittedQuery = displayedResult?.ctx.query ?? "";
+  const activeResultStrategy = displayedResult?.strategy ?? strategy;
 
   const [hoveredCitation, setHoveredCitation] = useState<{
     badgeId: string;
@@ -245,7 +253,7 @@ export default function AskInspectPage({
   const lastConsumedPromptIdRef = useRef<number | null>(null);
   const strategyCacheRef = useRef<Map<RetrievalStrategy, CachedStrategyResult>>(new Map());
   const strategyCacheKeyRef = useRef<string>("");
-  const lastSubmittedRef = useRef<QueryExecutionContext | null>(null);
+  const prevRepoIdRef = useRef<string>(selectedRepoId);
 
   const availableChunkSizes = useMemo(() => {
     if (repoDetail && repoDetail.id === selectedRepoId && repoDetail.chunk_sizes.length > 0) {
@@ -270,12 +278,11 @@ export default function AskInspectPage({
     queryRequestSeqRef.current += 1;
     strategyCacheRef.current.clear();
     strategyCacheKeyRef.current = "";
-    lastSubmittedRef.current = null;
     setCachedStrategies([]);
-    setLastSubmittedQuery("");
-    setResult(null);
+    setDisplayedResult(null);
     setQueryError(null);
     setQueryLoading(false);
+    setLoadingStrategy(null);
     setHoveredCitation(null);
     setDrawerOpen(false);
     setViewerFile(null);
@@ -287,7 +294,8 @@ export default function AskInspectPage({
   }, []);
 
   useEffect(() => {
-    if (lastSubmittedRef.current && lastSubmittedRef.current.repoId !== selectedRepoId) {
+    if (prevRepoIdRef.current !== selectedRepoId) {
+      prevRepoIdRef.current = selectedRepoId;
       resetRepoSession();
     }
   }, [resetRepoSession, selectedRepoId]);
@@ -365,33 +373,28 @@ export default function AskInspectPage({
       options?: { useCache?: boolean }
     ) => {
       const nextCacheKey = buildStrategyCacheKey(ctx);
-      if (strategyCacheKeyRef.current !== nextCacheKey) {
-        strategyCacheRef.current.clear();
-        strategyCacheKeyRef.current = nextCacheKey;
-        setCachedStrategies([]);
-      }
-
-      lastSubmittedRef.current = ctx;
-      setLastSubmittedQuery(ctx.query);
       setHoveredCitation(null);
-      setActiveCitationKey(null);
       setQueryError(null);
 
-      if (options?.useCache) {
+      if (options?.useCache && strategyCacheKeyRef.current === nextCacheKey) {
         const cached = strategyCacheRef.current.get(targetStrategy);
         if (cached) {
           queryRequestSeqRef.current += 1;
           setQueryLoading(false);
-          setResult(cached.response);
-          setResultRrfK(cached.rrfK);
-          setActiveResultStrategy(targetStrategy);
+          setLoadingStrategy(null);
+          setActiveCitationKey(null);
+          setDisplayedResult({
+            response: cached.response,
+            strategy: targetStrategy,
+            ctx,
+          });
           return;
         }
       }
 
       const reqSeq = ++queryRequestSeqRef.current;
       setQueryLoading(true);
-      setActiveResultStrategy(targetStrategy);
+      setLoadingStrategy(targetStrategy);
 
       try {
         const response = await runQuery({
@@ -403,20 +406,26 @@ export default function AskInspectPage({
           rrf_k: ctx.rrfK,
           judge_mode: ctx.judgeMode,
         });
-        if (strategyCacheKeyRef.current === nextCacheKey) {
-          strategyCacheRef.current.set(targetStrategy, { response, rrfK: ctx.rrfK });
-          setCachedStrategies(Array.from(strategyCacheRef.current.keys()));
-        }
         if (queryRequestSeqRef.current !== reqSeq) return;
-        setResult(response);
-        setResultRrfK(ctx.rrfK);
-        setActiveResultStrategy(targetStrategy);
+        if (strategyCacheKeyRef.current !== nextCacheKey) {
+          strategyCacheRef.current.clear();
+          strategyCacheKeyRef.current = nextCacheKey;
+        }
+        strategyCacheRef.current.set(targetStrategy, { response, rrfK: ctx.rrfK });
+        setCachedStrategies(Array.from(strategyCacheRef.current.keys()));
+        setActiveCitationKey(null);
+        setDisplayedResult({
+          response,
+          strategy: targetStrategy,
+          ctx,
+        });
       } catch (err) {
         if (queryRequestSeqRef.current !== reqSeq) return;
         setQueryError(err instanceof Error ? err.message : "Query failed");
       } finally {
         if (queryRequestSeqRef.current === reqSeq) {
           setQueryLoading(false);
+          setLoadingStrategy(null);
         }
       }
     },
@@ -451,11 +460,11 @@ export default function AskInspectPage({
 
   const handleCompareStrategy = useCallback(
     (targetStrategy: RetrievalStrategy) => {
-      const ctx = lastSubmittedRef.current;
+      const ctx = displayedResult?.ctx;
       if (!ctx || ctx.repoId !== selectedRepoId) return;
       void runStrategyQuery(ctx, targetStrategy, { useCache: true });
     },
-    [runStrategyQuery, selectedRepoId]
+    [displayedResult, runStrategyQuery, selectedRepoId]
   );
 
   useEffect(() => {
@@ -464,6 +473,8 @@ export default function AskInspectPage({
 
     const targetRepoId = pendingPrompt.repoId ?? selectedRepoId;
     if (pendingPrompt.repoId && pendingPrompt.repoId !== selectedRepoId) {
+      prevRepoIdRef.current = pendingPrompt.repoId;
+      resetRepoSession();
       onSelectRepoId(pendingPrompt.repoId);
     }
     if (pendingPrompt.strategy) {
@@ -494,6 +505,7 @@ export default function AskInspectPage({
     onSelectRepoId,
     pendingPrompt,
     readyRepos.length,
+    resetRepoSession,
     selectedRepoId,
     setStrategy,
     strategy,
@@ -558,6 +570,7 @@ export default function AskInspectPage({
               id="ask-repo-select"
               value={selectedRepoId}
               onChange={(event) => {
+                prevRepoIdRef.current = event.target.value;
                 resetRepoSession();
                 onSelectRepoId(event.target.value);
               }}
@@ -795,6 +808,7 @@ export default function AskInspectPage({
                     </span>
                     {STRATEGY_OPTIONS.map((option) => {
                       const isActive = activeResultStrategy === option.value;
+                      const isLoadingThis = queryLoading && loadingStrategy === option.value;
                       const isCached = cachedStrategies.includes(option.value);
                       return (
                         <button
@@ -813,12 +827,14 @@ export default function AskInspectPage({
                               : "border-subtle bg-elevated text-ink-secondary hover:border-strong hover:text-ink"
                           }`}
                         >
-                          {isCached && !isActive && (
+                          {isLoadingThis ? (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          ) : isCached && !isActive ? (
                             <span
                               className="h-1.5 w-1.5 rounded-full bg-sage"
                               aria-hidden="true"
                             />
-                          )}
+                          ) : null}
                           {option.compareLabel}
                         </button>
                       );

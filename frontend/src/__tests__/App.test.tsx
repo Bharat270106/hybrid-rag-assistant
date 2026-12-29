@@ -97,6 +97,8 @@ function mockUrl(input: RequestInfo | URL): string {
 describe("HybridRAG Frontend", () => {
   afterEach(() => {
     vi.useRealTimers();
+    localStorage.clear();
+    delete document.documentElement.dataset.theme;
   });
 
   it("clicks a [file_path:L10-L20] citation badge to fetch the file and highlight lines 10-20 in SourceViewer", async () => {
@@ -803,7 +805,8 @@ describe("HybridRAG Frontend", () => {
       name: /degraded · pgvector missing · extractive/i,
     });
     expect(healthBadge).toBeInTheDocument();
-    expect(healthBadge.className).toContain("amber");
+    expect(healthBadge).toHaveAttribute("data-status", "degraded");
+    expect(healthBadge.className).toContain("warm");
     expect(screen.queryByText(/backend offline/i)).not.toBeInTheDocument();
   });
 
@@ -866,6 +869,166 @@ describe("HybridRAG Frontend", () => {
     expect(runPayloadCaptured.body).toMatchObject({
       repo_id: "repo-1111",
       chunk_sizes: [512],
+    });
+  });
+
+  it("defaults to warm paper theme, toggles to warm dusk, and persists choice in localStorage", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { unmount } = render(<App />);
+
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("paper");
+    });
+
+    await user.click(screen.getByRole("button", { name: /switch to warm dusk/i }));
+    expect(document.documentElement.dataset.theme).toBe("dusk");
+    expect(localStorage.getItem("hybridrag-theme")).toBe("dusk");
+
+    unmount();
+
+    render(<App />);
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("dusk");
+    });
+
+    await user.click(screen.getByRole("button", { name: /switch to warm paper/i }));
+    expect(document.documentElement.dataset.theme).toBe("paper");
+    expect(localStorage.getItem("hybridrag-theme")).toBe("paper");
+  });
+
+  it("opens Command Palette with Ctrl+K/Meta+K, filters to Eval Benchmarks, and closes on Escape without submitting forms", async () => {
+    const user = userEvent.setup();
+    let queryCalls = 0;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") return jsonResponse([]);
+      if (url === "/api/query" && method === "POST") {
+        queryCalls += 1;
+        return jsonResponse({
+          answer: "Should not run.",
+          citations: [],
+          retrieval_ms: 1,
+          generation_ms: 1,
+          total_ms: 2,
+          hallucination_check: {
+            judge_mode: "deterministic",
+            total_claims: 0,
+            unsupported_claims: 0,
+            fabricated_citations: [],
+            hallucination_rate: 0,
+          },
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    const queryBox = await screen.findByPlaceholderText(/ask a question/i);
+    await user.type(queryBox, "Keep my draft");
+
+    // Ctrl+Shift+K should be ignored
+    fireEvent.keyDown(queryBox, { key: "k", ctrlKey: true, shiftKey: true });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+
+    // Ctrl+K opens palette without submitting form
+    fireEvent.keyDown(queryBox, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("command-palette");
+    expect(palette).toBeInTheDocument();
+    expect(queryCalls).toBe(0);
+
+    // Escape closes palette cleanly and preserves draft input
+    fireEvent.keyDown(within(palette).getByRole("combobox"), { key: "Escape" });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(queryBox).toHaveValue("Keep my draft");
+
+    // Meta+K opens palette, filter and navigate to Eval Benchmarks
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const reopened = await screen.findByTestId("command-palette");
+    const searchInput = within(reopened).getByRole("combobox");
+    await user.type(searchInput, "Eval");
+    await user.click(within(reopened).getByRole("option", { name: /eval benchmarks/i }));
+
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(await screen.findByLabelText(/target corpus/i)).toBeInTheDocument();
+    expect(queryCalls).toBe(0);
+  });
+
+  it("launches a strategy change and sample prompt from Command Palette on another tab", async () => {
+    const user = userEvent.setup();
+    const capturedQueries: Record<string, unknown>[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") return jsonResponse([]);
+      if (url === "/api/query" && method === "POST") {
+        capturedQueries.push(JSON.parse(String(init?.body)));
+        return jsonResponse({
+          answer: "Verified [src/auth.py:L10-L20].",
+          citations: sampleChunks,
+          retrieval_ms: 5,
+          generation_ms: 10,
+          total_ms: 15,
+          hallucination_check: {
+            judge_mode: "deterministic",
+            total_claims: 1,
+            unsupported_claims: 0,
+            fabricated_citations: [],
+            hallucination_rate: 0,
+          },
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /^eval benchmarks$/i }));
+    await screen.findByLabelText(/target corpus/i);
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette1 = await screen.findByTestId("command-palette");
+    await user.click(within(palette1).getByRole("option", { name: /^bm25 lexical/i }));
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette2 = await screen.findByTestId("command-palette");
+    await user.click(
+      within(palette2).getByRole("option", { name: /how does token verification and expiry work/i })
+    );
+
+    await waitFor(() => {
+      expect(capturedQueries).toHaveLength(1);
+    });
+    expect(capturedQueries[0]).toMatchObject({
+      repo_id: "repo-1111",
+      strategy: "bm25",
+      query: "How does token verification and expiry work?",
     });
   });
 });

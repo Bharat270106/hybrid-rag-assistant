@@ -24,12 +24,17 @@ import {
 } from "../api/client";
 import ScoreBreakdownTable, { chunkCitationKey } from "../components/ScoreBreakdownTable";
 import SourceViewer from "../components/SourceViewer";
+import type { PendingAskPrompt } from "../App";
 
 interface AskInspectPageProps {
   repos: RepositorySummary[];
   selectedRepoId: string;
   onSelectRepoId: (repoId: string) => void;
   onNavigateToRepos: () => void;
+  strategy?: RetrievalStrategy;
+  onSelectStrategy?: (strategy: RetrievalStrategy) => void;
+  pendingPrompt?: PendingAskPrompt | null;
+  onConsumePendingPrompt?: (id: number) => void;
 }
 
 const DEFAULT_CHUNK_SIZES = [256, 512, 1024];
@@ -81,6 +86,10 @@ export default function AskInspectPage({
   selectedRepoId,
   onSelectRepoId,
   onNavigateToRepos,
+  strategy: controlledStrategy,
+  onSelectStrategy,
+  pendingPrompt,
+  onConsumePendingPrompt,
 }: AskInspectPageProps) {
   const readyRepos = useMemo(
     () => repos.filter((repo) => repo.status === "ready"),
@@ -88,7 +97,18 @@ export default function AskInspectPage({
   );
 
   const [repoDetail, setRepoDetail] = useState<RepositoryDetail | null>(null);
-  const [strategy, setStrategy] = useState<RetrievalStrategy>("hybrid_rrf");
+  const [localStrategy, setLocalStrategy] = useState<RetrievalStrategy>("hybrid_rrf");
+  const strategy = controlledStrategy ?? localStrategy;
+  const setStrategy = useCallback(
+    (next: RetrievalStrategy) => {
+      if (onSelectStrategy) {
+        onSelectStrategy(next);
+      } else {
+        setLocalStrategy(next);
+      }
+    },
+    [onSelectStrategy]
+  );
   const [chunkSize, setChunkSize] = useState<number>(512);
   const [topK, setTopK] = useState<number>(5);
   const [rrfK, setRrfK] = useState<number>(60);
@@ -107,6 +127,7 @@ export default function AskInspectPage({
 
   const fileRequestSeqRef = useRef(0);
   const queryRequestSeqRef = useRef(0);
+  const lastConsumedPromptIdRef = useRef<number | null>(null);
 
   const availableChunkSizes = useMemo(() => {
     if (repoDetail && repoDetail.id === selectedRepoId && repoDetail.chunk_sizes.length > 0) {
@@ -179,35 +200,89 @@ export default function AskInspectPage({
     [openCitation]
   );
 
+  const executeQuery = useCallback(
+    async (
+      rawQuery: string,
+      options?: { repoId?: string; strategy?: RetrievalStrategy }
+    ) => {
+      const trimmed = rawQuery.trim();
+      const targetRepoId = options?.repoId ?? selectedRepoId;
+      const targetStrategy = options?.strategy ?? strategy;
+      if (!targetRepoId || !trimmed) return;
+
+      const reqSeq = ++queryRequestSeqRef.current;
+      setQueryLoading(true);
+      setQueryError(null);
+      setActiveCitationKey(null);
+      try {
+        const response = await runQuery({
+          repo_id: targetRepoId,
+          query: trimmed,
+          strategy: targetStrategy,
+          top_k: topK,
+          chunk_size: chunkSize,
+          rrf_k: rrfK,
+          judge_mode: judgeMode,
+        });
+        if (queryRequestSeqRef.current !== reqSeq) return;
+        setResult(response);
+      } catch (err) {
+        if (queryRequestSeqRef.current !== reqSeq) return;
+        setQueryError(err instanceof Error ? err.message : "Query failed");
+      } finally {
+        if (queryRequestSeqRef.current === reqSeq) {
+          setQueryLoading(false);
+        }
+      }
+    },
+    [chunkSize, judgeMode, rrfK, selectedRepoId, strategy, topK]
+  );
+
+  useEffect(() => {
+    if (!pendingPrompt) return;
+    if (lastConsumedPromptIdRef.current === pendingPrompt.id) return;
+
+    const targetRepoId = pendingPrompt.repoId ?? selectedRepoId;
+    if (pendingPrompt.repoId && pendingPrompt.repoId !== selectedRepoId) {
+      onSelectRepoId(pendingPrompt.repoId);
+    }
+    if (pendingPrompt.strategy) {
+      setStrategy(pendingPrompt.strategy);
+    }
+    setQueryText(pendingPrompt.query);
+
+    if (pendingPrompt.autoRun && !targetRepoId) {
+      if (readyRepos.length === 0) {
+        lastConsumedPromptIdRef.current = pendingPrompt.id;
+        onConsumePendingPrompt?.(pendingPrompt.id);
+      }
+      return;
+    }
+
+    lastConsumedPromptIdRef.current = pendingPrompt.id;
+    onConsumePendingPrompt?.(pendingPrompt.id);
+
+    if (pendingPrompt.autoRun && targetRepoId) {
+      void executeQuery(pendingPrompt.query, {
+        repoId: targetRepoId,
+        strategy: pendingPrompt.strategy ?? strategy,
+      });
+    }
+  }, [
+    executeQuery,
+    onConsumePendingPrompt,
+    onSelectRepoId,
+    pendingPrompt,
+    readyRepos.length,
+    selectedRepoId,
+    setStrategy,
+    strategy,
+  ]);
+
   const handleSubmit = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    const trimmed = queryText.trim();
-    if (!selectedRepoId || !trimmed || queryLoading) return;
-
-    const reqSeq = ++queryRequestSeqRef.current;
-    setQueryLoading(true);
-    setQueryError(null);
-    setActiveCitationKey(null);
-    try {
-      const response = await runQuery({
-        repo_id: selectedRepoId,
-        query: trimmed,
-        strategy,
-        top_k: topK,
-        chunk_size: chunkSize,
-        rrf_k: rrfK,
-        judge_mode: judgeMode,
-      });
-      if (queryRequestSeqRef.current !== reqSeq) return;
-      setResult(response);
-    } catch (err) {
-      if (queryRequestSeqRef.current !== reqSeq) return;
-      setQueryError(err instanceof Error ? err.message : "Query failed");
-    } finally {
-      if (queryRequestSeqRef.current === reqSeq) {
-        setQueryLoading(false);
-      }
-    }
+    if (!selectedRepoId || !queryText.trim() || queryLoading) return;
+    await executeQuery(queryText);
   };
 
   const answerSegments = useMemo(

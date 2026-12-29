@@ -2,12 +2,62 @@
 @tailwind components;
 @tailwind utilities;
 
+:root,
+[data-theme="paper"] {
+  color-scheme: light;
+  --bg-canvas: #faf8f5;
+  --bg-surface: #f2efe9;
+  --bg-elevated: #ffffff;
+  --bg-muted: #eae4da;
+  --border-subtle: #e4ddd0;
+  --border-strong: #d1c7b7;
+  --text-primary: #1f2421;
+  --text-secondary: #4b524e;
+  --text-muted: #6e685f;
+  --accent-primary: #1b7f6e;
+  --accent-primary-soft: #e3f1ed;
+  --accent-warm: #b45309;
+  --accent-warm-soft: #fff3d6;
+  --accent-terracotta: #c25e3e;
+  --accent-terracotta-soft: #f9eae4;
+  --accent-vector: #2b6cb0;
+  --accent-vector-soft: #e6f0fa;
+  --highlight-line-bg: #fff3d6;
+  --highlight-line-border: #d97706;
+}
+
+[data-theme="dusk"] {
+  color-scheme: dark;
+  --bg-canvas: #171c1b;
+  --bg-surface: #1e2523;
+  --bg-elevated: #242c2a;
+  --bg-muted: #2a3330;
+  --border-subtle: #2e3936;
+  --border-strong: #3f4d49;
+  --text-primary: #e7e2d8;
+  --text-secondary: #c6c1b7;
+  --text-muted: #93a19c;
+  --accent-primary: #7ec8a7;
+  --accent-primary-soft: rgba(126, 200, 167, 0.14);
+  --accent-warm: #e5b869;
+  --accent-warm-soft: rgba(229, 184, 105, 0.14);
+  --accent-terracotta: #d97e61;
+  --accent-terracotta-soft: rgba(217, 126, 97, 0.14);
+  --accent-vector: #82b8d9;
+  --accent-vector-soft: rgba(130, 184, 217, 0.14);
+  --highlight-line-bg: rgba(229, 184, 105, 0.16);
+  --highlight-line-border: #e5b869;
+}
+
 @layer base {
-  html {
-    color-scheme: dark;
+  html,
+  body {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
   }
 
   body {
+    font-family: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
@@ -18,21 +68,30 @@
   }
 }
 
-/* Subtle dark scrollbars for code viewer and sidebars */
+.palette-backdrop {
+  background-color: rgba(31, 36, 33, 0.36);
+  backdrop-filter: blur(2px);
+}
+
+[data-theme="dusk"] .palette-backdrop {
+  background-color: rgba(10, 14, 13, 0.62);
+}
+
+/* Warm subtle scrollbars for editorial surfaces and code drawer */
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.6);
+  background: var(--bg-surface);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(71, 85, 105, 0.7);
+  background: var(--border-strong);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.9);
+  background: var(--text-muted);
 }

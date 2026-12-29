@@ -208,12 +208,54 @@ describe("HybridRAG Frontend", () => {
     expect(screen.getByRole("columnheader", { name: /bm25 rank/i })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: /vector rank/i })).toBeInTheDocument();
     expect(screen.getByRole("columnheader", { name: /rrf score/i })).toBeInTheDocument();
+    expect(screen.getByRole("columnheader", { name: /fusion mix/i })).toBeInTheDocument();
 
     expect(screen.getByText("0.03252")).toBeInTheDocument();
     expect(screen.getByText("verify_token")).toBeInTheDocument();
 
+    const fusionBar = screen.getByTestId("fusion-mix-chunk-1");
+    expect(fusionBar).toHaveAttribute("data-bm25-share", "49.6");
+    expect(fusionBar).toHaveAttribute("data-vector-share", "50.4");
+
     await user.click(screen.getByRole("button", { name: /src\/auth\.py:L10-L20/i }));
     expect(onSelectChunk).toHaveBeenCalledWith(sampleChunks[0]);
+  });
+
+  it("ScoreBreakdownTable Fusion Mix handles null BM25/vector ranks without NaN", () => {
+    const nullRankChunks: RetrievedChunk[] = [
+      {
+        ...sampleChunks[0],
+        chunk_id: "chunk-vec-only",
+        bm25_rank: null,
+        bm25_score: 0,
+        vector_rank: 1,
+        vector_score: 0.91,
+      },
+      {
+        ...sampleChunks[1],
+        chunk_id: "chunk-none",
+        bm25_rank: null,
+        bm25_score: 0,
+        vector_rank: null,
+        vector_score: 0,
+      },
+    ];
+
+    render(
+      <ScoreBreakdownTable
+        citations={nullRankChunks}
+        activeCitationKey={null}
+        onSelectChunk={vi.fn()}
+      />
+    );
+
+    const vecOnlyBar = screen.getByTestId("fusion-mix-chunk-vec-only");
+    expect(vecOnlyBar).toHaveAttribute("data-bm25-share", "0.0");
+    expect(vecOnlyBar).toHaveAttribute("data-vector-share", "100.0");
+
+    const noneBar = screen.getByTestId("fusion-mix-chunk-none");
+    expect(noneBar).toHaveAttribute("data-bm25-share", "0.0");
+    expect(noneBar).toHaveAttribute("data-vector-share", "0.0");
   });
 
   it("RepositoriesPage submits GitHub URL and .zip upload and polls status until ready", async () => {
@@ -738,6 +780,7 @@ describe("HybridRAG Frontend", () => {
     expect(rrfInput).toHaveValue(0);
 
     const queryBox = screen.getByPlaceholderText(/ask a question/i);
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
     await user.type(queryBox, "Verify token");
     await user.click(screen.getByRole("button", { name: /^ask$/i }));
 
@@ -752,7 +795,7 @@ describe("HybridRAG Frontend", () => {
     expect(within(viewer).getByText(/loading source file/i)).toBeInTheDocument();
 
     await user.click(within(viewer).getByRole("button", { name: /close source viewer/i }));
-    expect(within(viewer).getByText(/select a citation badge to inspect source/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
 
     await act(async () => {
       resolveFileFetch?.(
@@ -768,8 +811,7 @@ describe("HybridRAG Frontend", () => {
       await Promise.resolve();
     });
 
-    expect(within(viewer).queryByText("src/auth.py")).not.toBeInTheDocument();
-    expect(within(viewer).getByText(/select a citation badge to inspect source/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
   });
 
   it("renders amber degraded health badge on HTTP 503 instead of backend offline", async () => {
@@ -1030,5 +1072,237 @@ describe("HybridRAG Frontend", () => {
       strategy: "bm25",
       query: "How does token verification and expiry work?",
     });
+  });
+
+  it("shows citation peek on hover/focus, copies citation in SourceViewer, and closes drawer on Escape without fighting Command Palette", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/query" && method === "POST") {
+        return jsonResponse({
+          answer: "Token checks live in [src/auth.py:L10-L20].",
+          citations: sampleChunks,
+          retrieval_ms: 4.0,
+          generation_ms: 9.0,
+          total_ms: 13.0,
+          hallucination_check: {
+            judge_mode: "deterministic",
+            total_claims: 1,
+            unsupported_claims: 0,
+            fabricated_citations: [],
+            hallucination_rate: 0,
+          },
+        });
+      }
+      if (url.startsWith("/api/repos/repo-1111/file?path=")) {
+        return jsonResponse({
+          repo_id: "repo-1111",
+          file_path: "src/auth.py",
+          language: "python",
+          line_count: 25,
+          content_hash: "hash-1",
+          raw_content: sampleFileLines,
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
+
+    const queryBox = await screen.findByPlaceholderText(/ask a question/i);
+    await user.type(queryBox, "Where is verify_token?");
+    await user.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    const badge = await screen.findByRole("button", { name: "[src/auth.py:L10-L20]" });
+    await user.hover(badge);
+
+    const peek = await screen.findByTestId("citation-peek");
+    expect(within(peek).getByText("verify_token")).toBeInTheDocument();
+    expect(within(peek).getByText(/def verify_token/)).toBeInTheDocument();
+    expect(within(peek).getByText(/0\.03252/)).toBeInTheDocument();
+
+    await user.unhover(badge);
+    expect(screen.queryByTestId("citation-peek")).not.toBeInTheDocument();
+
+    fireEvent.focus(badge);
+    expect(await screen.findByTestId("citation-peek")).toBeInTheDocument();
+    fireEvent.blur(badge);
+    expect(screen.queryByTestId("citation-peek")).not.toBeInTheDocument();
+
+    await user.click(badge);
+    expect(screen.queryByTestId("citation-peek")).not.toBeInTheDocument();
+
+    const viewer = await screen.findByTestId("source-viewer");
+    expect(within(viewer).getByText("src/auth.py")).toBeInTheDocument();
+
+    const copyButton = within(viewer).getByRole("button", { name: /copy citation/i });
+    await user.click(copyButton);
+    expect(writeText).toHaveBeenCalledWith("[src/auth.py:L10-L20]");
+    expect(within(viewer).getByRole("button", { name: /copied/i })).toBeInTheDocument();
+
+    // Command Palette Escape should close palette without closing SourceViewer
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palette = await screen.findByTestId("command-palette");
+    fireEvent.keyDown(within(palette).getByRole("combobox"), { key: "Escape" });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(screen.getByTestId("source-viewer")).toBeInTheDocument();
+
+    // Escape with no modal open collapses the SourceViewer drawer
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
+  });
+
+  it("uses adaptive starter chips, caches strategy compare pills, and invalidates cache on new query or repo switch", async () => {
+    const user = userEvent.setup();
+    const customRepo: RepositorySummary = {
+      ...sampleRepo,
+      id: "repo-custom-9999",
+      name: "billing-service",
+    };
+    const capturedQueries: Array<{ repo_id: string; strategy: string; query: string }> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") {
+        return jsonResponse([sampleRepo, customRepo]);
+      }
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/repos/repo-custom-9999" && method === "GET") {
+        return jsonResponse({ ...customRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/query" && method === "POST") {
+        const body = JSON.parse(String(init?.body)) as {
+          repo_id: string;
+          strategy: string;
+          query: string;
+        };
+        capturedQueries.push(body);
+        return jsonResponse({
+          answer: `[${body.strategy}] Answer for "${body.query}" [src/auth.py:L10-L20].`,
+          citations: sampleChunks,
+          retrieval_ms: 4.0,
+          generation_ms: 8.0,
+          total_ms: 12.0,
+          hallucination_check: {
+            judge_mode: "deterministic",
+            total_claims: 1,
+            unsupported_claims: 0,
+            fabricated_citations: [],
+            hallucination_rate: 0,
+          },
+        });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+
+    // TaskFlow repo shows TaskFlow-specific starter prompt chips
+    const starterChips = await screen.findByTestId("starter-prompts");
+    const taskflowChip = within(starterChips).getByRole("button", {
+      name: /how does token verification and expiry work/i,
+    });
+    await user.click(taskflowChip);
+
+    await waitFor(() => {
+      expect(capturedQueries).toHaveLength(1);
+    });
+    expect(capturedQueries[0]).toMatchObject({
+      repo_id: "repo-1111",
+      strategy: "hybrid_rrf",
+      query: "How does token verification and expiry work?",
+    });
+    expect(await screen.findByText(/\[hybrid_rrf\] Answer for/i)).toBeInTheDocument();
+
+    // Strategy compare bar re-runs BM25 and caches Hybrid RRF
+    const compareBar = screen.getByTestId("strategy-compare-bar");
+    await user.click(within(compareBar).getByRole("button", { name: /^bm25$/i }));
+
+    await waitFor(() => {
+      expect(capturedQueries).toHaveLength(2);
+    });
+    expect(capturedQueries[1]).toMatchObject({
+      repo_id: "repo-1111",
+      strategy: "bm25",
+      query: "How does token verification and expiry work?",
+    });
+    expect(await screen.findByText(/\[bm25\] Answer for/i)).toBeInTheDocument();
+
+    // Clicking Hybrid RRF uses cached result with zero extra network call
+    await user.click(within(compareBar).getByRole("button", { name: /hybrid rrf/i }));
+    expect(await screen.findByText(/\[hybrid_rrf\] Answer for/i)).toBeInTheDocument();
+    expect(capturedQueries).toHaveLength(2);
+
+    // Editing draft query without submitting does not mix with lastSubmittedQuery on compare click
+    const queryBox = screen.getByPlaceholderText(/ask a question/i);
+    await user.clear(queryBox);
+    await user.type(queryBox, "How are errors handled?");
+    await user.click(within(compareBar).getByRole("button", { name: /^vector$/i }));
+    await waitFor(() => {
+      expect(capturedQueries).toHaveLength(3);
+    });
+    expect(capturedQueries[2]).toMatchObject({
+      repo_id: "repo-1111",
+      strategy: "vector",
+      query: "How does token verification and expiry work?",
+    });
+
+    // Submitting a new query invalidates the previous strategy cache
+    await user.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(capturedQueries).toHaveLength(4);
+    });
+    expect(capturedQueries[3]).toMatchObject({
+      repo_id: "repo-1111",
+      strategy: "hybrid_rrf",
+      query: "How are errors handled?",
+    });
+
+    await user.click(within(compareBar).getByRole("button", { name: /^bm25$/i }));
+    await waitFor(() => {
+      expect(capturedQueries).toHaveLength(5);
+    });
+    expect(capturedQueries[4]).toMatchObject({
+      repo_id: "repo-1111",
+      strategy: "bm25",
+      query: "How are errors handled?",
+    });
+
+    // Switching repo invalidates answer, compare bar, and adapts starter chips
+    const repoSelect = screen.getByLabelText(/repository/i);
+    await user.selectOptions(repoSelect, "repo-custom-9999");
+
+    expect(screen.queryByTestId("strategy-compare-bar")).not.toBeInTheDocument();
+    const customChips = await screen.findByTestId("starter-prompts");
+    expect(
+      within(customChips).getByRole("button", {
+        name: /explain the architecture and main entry points/i,
+      })
+    ).toBeInTheDocument();
+    expect(
+      within(customChips).queryByRole("button", {
+        name: /trace how tasks are created and persisted/i,
+      })
+    ).not.toBeInTheDocument();
   });
 });

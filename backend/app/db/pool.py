@@ -51,6 +51,7 @@ class Database:
             max_size=self._max_size,
             max_idle=60.0 if self._min_size == 0 else 300.0,
             check=AsyncConnectionPool.check_connection,
+            kwargs={"prepare_threshold": None},
             open=False,
         )
         await pool.open()

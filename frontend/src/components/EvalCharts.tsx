@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { EvalSummaryRow } from "../api/client";
 
 interface EvalChartsProps {
@@ -370,21 +370,25 @@ function GroupedBarChart({
 export default function EvalCharts({ rows }: EvalChartsProps) {
   const [focusedMetric, setFocusedMetric] = useState<MetricFocus>("all");
 
+  const { chunkSizes, strategies, lookup } = useMemo(() => {
+    const sizes = Array.from(new Set(rows.map((row) => row.chunk_size))).sort(
+      (a, b) => a - b
+    );
+    const presentStrategies = Array.from(new Set(rows.map((row) => row.strategy)));
+    const orderedStrategies = [
+      ...STRATEGY_ORDER.filter((strategy) => presentStrategies.includes(strategy)),
+      ...presentStrategies.filter((strategy) => !STRATEGY_ORDER.includes(strategy)),
+    ];
+
+    const map = new Map<string, EvalSummaryRow>();
+    for (const row of rows) {
+      map.set(`${row.chunk_size}::${row.strategy}`, row);
+    }
+
+    return { chunkSizes: sizes, strategies: orderedStrategies, lookup: map };
+  }, [rows]);
+
   if (rows.length === 0) return null;
-
-  const chunkSizes = Array.from(new Set(rows.map((row) => row.chunk_size))).sort(
-    (a, b) => a - b
-  );
-  const presentStrategies = Array.from(new Set(rows.map((row) => row.strategy)));
-  const strategies = [
-    ...STRATEGY_ORDER.filter((strategy) => presentStrategies.includes(strategy)),
-    ...presentStrategies.filter((strategy) => !STRATEGY_ORDER.includes(strategy)),
-  ];
-
-  const lookup = new Map<string, EvalSummaryRow>();
-  for (const row of rows) {
-    lookup.set(`${row.chunk_size}::${row.strategy}`, row);
-  }
 
   const visibleCharts =
     focusedMetric === "all"

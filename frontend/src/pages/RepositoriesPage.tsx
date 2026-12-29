@@ -231,8 +231,15 @@ export default function RepositoriesPage({
         const nested = await Promise.all(entries.map((entry) => readEntryFiles(entry)));
         resolvedFiles = nested.flat();
       } catch {
+        if (hasDirectory) {
+          clearUploadSelection();
+          setFormSuccess(null);
+          setFormError(
+            "Could not read the dropped folder. Please try the Folder Picker instead."
+          );
+          return;
+        }
         resolvedFiles = fallbackFiles;
-        hasDirectory = false;
       }
       if (resolvedFiles.length === 0 && !hasDirectory && fallbackFiles.length > 0) {
         resolvedFiles = fallbackFiles;

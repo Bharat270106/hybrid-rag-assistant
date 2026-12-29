@@ -1932,4 +1932,178 @@ describe("HybridRAG Frontend", () => {
     expect(screen.getByLabelText(/filter by category/i)).toHaveValue("all");
     expect(screen.getByLabelText(/filter by strategy/i)).toHaveValue("all");
   });
+
+  it("EvalCharts keeps active chart tooltip visible while typing in the Per-Query filter input", async () => {
+    const user = userEvent.setup();
+    const run = {
+      id: "run-tooltip-persist",
+      run_id: "run-tooltip-persist",
+      repo_id: "repo-1111",
+      dataset_name: "questions.jsonl",
+      judge_mode: "deterministic",
+      status: "completed",
+      error_message: null,
+      config: {
+        chunk_sizes: [256, 512, 1024],
+        strategies: ["bm25", "vector", "hybrid_rrf"],
+      },
+      summary: {
+        rows: nineRowSummary,
+        metadata: { query_count: 2 },
+      },
+      created_at: "2026-12-26T10:00:00Z",
+      completed_at: "2026-12-26T10:01:00Z",
+    };
+
+    const perQuery = [
+      {
+        query_id: "q-keep-1",
+        category: "auth",
+        chunk_size: 512,
+        strategy: "hybrid_rrf",
+        question: "How does token verification work?",
+        recall_at_5: 1,
+        recall_at_10: 1,
+        mrr_at_10: 1,
+        retrieval_ms: 10.2,
+        hallucination_rate: 0,
+        judge_mode: "deterministic",
+        total_claims: 1,
+        unsupported_claims: 0,
+        fabricated_citations: [],
+        hit_ranks: [1],
+        top_citations: ["src/auth.py:L10-L20"],
+        answer: "Uses verify_token.",
+      },
+      {
+        query_id: "q-hide-2",
+        category: "billing",
+        chunk_size: 512,
+        strategy: "bm25",
+        question: "Where are invoice totals calculated?",
+        recall_at_5: 0.5,
+        recall_at_10: 1,
+        mrr_at_10: 0.5,
+        retrieval_ms: 4.1,
+        hallucination_rate: 0,
+        judge_mode: "deterministic",
+        total_claims: 1,
+        unsupported_claims: 0,
+        fabricated_citations: [],
+        hit_ranks: [2],
+        top_citations: ["src/billing.py:L4-L18"],
+        answer: "Uses compute_total.",
+      },
+    ];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/eval/runs" && method === "GET") return jsonResponse([run]);
+      if (url === "/api/eval/runs/run-tooltip-persist" && method === "GET") {
+        return jsonResponse({ ...run, per_query_results: perQuery });
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(screen.getByRole("button", { name: /^eval benchmarks$/i }));
+
+    const charts = await screen.findByTestId("eval-charts");
+    const drawerToggle = await screen.findByRole("button", { name: /per-query results \(2\)/i });
+    await user.click(drawerToggle);
+    const searchInput = await screen.findByLabelText(/filter queries/i);
+
+    const hybridBar = within(charts).getByTestId("chart-bar-recall5-256-hybrid_rrf");
+    fireEvent.mouseEnter(hybridBar);
+    expect(await within(charts).findByTestId("chart-tooltip")).toHaveTextContent(/78\.0%/);
+
+    await user.type(searchInput, "token");
+    expect(screen.getByText(/q-keep-1/)).toBeInTheDocument();
+    expect(screen.queryByText(/q-hide-2/)).not.toBeInTheDocument();
+
+    const tooltipAfterTyping = within(charts).getByTestId("chart-tooltip");
+    expect(tooltipAfterTyping).toHaveTextContent(/256 tok/i);
+    expect(tooltipAfterTyping).toHaveTextContent(/78\.0%/);
+  });
+
+  it("RepositoriesPage drag-and-drop shows error and stages no files when directory readEntries fails", async () => {
+    const user = userEvent.setup();
+    let uploadCalled = false;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/repos/upload" && method === "POST") {
+        uploadCalled = true;
+        throw new Error("Should not upload when directory read fails");
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /^repositories$/i }));
+    await user.click(screen.getByRole("button", { name: /upload \.zip \/ folder/i }));
+
+    const dropzone = screen.getByTestId("upload-dropzone");
+
+    // Pre-stage a valid archive so we verify failed directory drop clears prior selection.
+    const priorZip = new File(["PK\x03\x04old"], "prior.zip", { type: "application/zip" });
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [priorZip],
+      },
+    });
+    expect(await screen.findByText(/prior\.zip/i)).toBeInTheDocument();
+
+    const brokenDirEntry = {
+      isFile: false,
+      isDirectory: true,
+      name: "broken-folder",
+      createReader: () => ({
+        readEntries: (
+          _success: (entries: unknown[]) => void,
+          errorCallback?: (error: DOMException) => void
+        ) => {
+          errorCallback?.(new DOMException("Permission denied", "NotReadableError"));
+        },
+      }),
+    };
+
+    const placeholderDirFile = new File([], "broken-folder", { type: "" });
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [placeholderDirFile],
+        items: [
+          {
+            kind: "file",
+            webkitGetAsEntry: () => brokenDirEntry,
+          },
+        ],
+      },
+    });
+
+    expect(
+      await screen.findByText(
+        /could not read the dropped folder\. please try the folder picker instead\./i
+      )
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/prior\.zip/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/broken-folder/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/files selected/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /clear selected/i })).not.toBeInTheDocument();
+    expect(uploadCalled).toBe(false);
+  });
 });

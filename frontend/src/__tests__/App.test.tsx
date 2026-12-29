@@ -1454,4 +1454,216 @@ describe("HybridRAG Frontend", () => {
 
     expect(screen.queryByTestId("source-viewer")).not.toBeInTheDocument();
   });
+
+  it("RepositoriesPage drag-and-drop auto-detects .zip archive, multi-file fallback, and mixed-file validation error", async () => {
+    const user = userEvent.setup();
+    const uploadedForms: FormData[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/repos/upload" && method === "POST") {
+        uploadedForms.push(init?.body as FormData);
+        return jsonResponse(
+          {
+            repo_id: `repo-drop-${uploadedForms.length}`,
+            name: "dropped-repo",
+            source_type: "upload",
+            source_uri: "upload://dropped",
+            status: "pending",
+            chunk_sizes: [512],
+          },
+          202
+        );
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /^repositories$/i }));
+    await user.click(screen.getByRole("button", { name: /upload \.zip \/ folder/i }));
+
+    const dropzone = screen.getByTestId("upload-dropzone");
+    expect(dropzone).toHaveAttribute("data-drag-over", "false");
+
+    fireEvent.dragOver(dropzone);
+    expect(dropzone).toHaveAttribute("data-drag-over", "true");
+    fireEvent.dragLeave(dropzone, { relatedTarget: document.body });
+    expect(dropzone).toHaveAttribute("data-drag-over", "false");
+
+    // 1. Drop mixed .zip + source file -> shows validation error
+    const mixedZip = new File(["PK\x03\x04zip"], "archive.zip", { type: "application/zip" });
+    const extraFile = new File(["# readme"], "README.md", { type: "text/markdown" });
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [mixedZip, extraFile],
+      },
+    });
+    expect(
+      await screen.findByText(/not mixed or multiple \.zip files/i)
+    ).toBeInTheDocument();
+
+    // 2. Switch to Folder Picker, then drop single .zip -> auto-selects .zip Archive and uploads
+    await user.click(screen.getByRole("button", { name: /folder picker/i }));
+    const dropZip = new File(["PK\x03\x04bundle"], "dropped-project.zip", {
+      type: "application/zip",
+    });
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [dropZip],
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/dropped-project\.zip/i)).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/\.zip archive/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /upload & index/i }));
+    await waitFor(() => {
+      expect(uploadedForms).toHaveLength(1);
+    });
+    expect((uploadedForms[0].get("archive") as File)?.name).toBe("dropped-project.zip");
+
+    // 3. Drop multiple source files without webkitGetAsEntry -> auto-selects Folder Picker and uploads
+    const fileA = new File(["print('a')"], "main.py", { type: "text/x-python" });
+    const fileB = new File(["print('b')"], "utils.py", { type: "text/x-python" });
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [fileA, fileB],
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/2 files selected/i)).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/project folder/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /upload & index/i }));
+    await waitFor(() => {
+      expect(uploadedForms).toHaveLength(2);
+    });
+    const uploadedFiles = uploadedForms[1].getAll("files") as File[];
+    expect(uploadedFiles.map((file) => file.name)).toEqual(["main.py", "utils.py"]);
+  });
+
+  it("RepositoriesPage drag-and-drop traverses webkitGetAsEntry directories recursively and preserves relative paths", async () => {
+    const user = userEvent.setup();
+    const uploadedForms: FormData[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = mockUrl(input);
+      const method = init?.method ?? "GET";
+      if (url === "/health") return jsonResponse(sampleHealth);
+      if (url === "/api/repos" && method === "GET") return jsonResponse([sampleRepo]);
+      if (url === "/api/repos/repo-1111" && method === "GET") {
+        return jsonResponse({ ...sampleRepo, chunk_sizes: [512], files: [] });
+      }
+      if (url === "/api/repos/upload" && method === "POST") {
+        uploadedForms.push(init?.body as FormData);
+        return jsonResponse(
+          {
+            repo_id: "repo-folder-drop",
+            name: "my-folder",
+            source_type: "upload",
+            source_uri: "upload://my-folder",
+            status: "pending",
+            chunk_sizes: [512],
+          },
+          202
+        );
+      }
+      throw new Error(`Unhandled fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /^repositories$/i }));
+    await user.click(screen.getByRole("button", { name: /upload \.zip \/ folder/i }));
+
+    const dropzone = screen.getByTestId("upload-dropzone");
+
+    const nestedFileEntry = {
+      isFile: true,
+      isDirectory: false,
+      name: "app.py",
+      fullPath: "/my-folder/src/app.py",
+      file: (cb: (file: File) => void) => {
+        cb(new File(["print('app')"], "app.py", { type: "text/x-python" }));
+      },
+    };
+    const rootReadmeEntry = {
+      isFile: true,
+      isDirectory: false,
+      name: "README.md",
+      fullPath: "/my-folder/README.md",
+      file: (cb: (file: File) => void) => {
+        cb(new File(["# My Folder"], "README.md", { type: "text/markdown" }));
+      },
+    };
+    let srcReadCount = 0;
+    const srcDirEntry = {
+      isFile: false,
+      isDirectory: true,
+      name: "src",
+      fullPath: "/my-folder/src",
+      createReader: () => ({
+        readEntries: (cb: (entries: unknown[]) => void) => {
+          srcReadCount += 1;
+          cb(srcReadCount === 1 ? [nestedFileEntry] : []);
+        },
+      }),
+    };
+    let rootReadCount = 0;
+    const rootDirEntry = {
+      isFile: false,
+      isDirectory: true,
+      name: "my-folder",
+      fullPath: "/my-folder",
+      createReader: () => ({
+        readEntries: (cb: (entries: unknown[]) => void) => {
+          rootReadCount += 1;
+          if (rootReadCount === 1) {
+            cb([srcDirEntry]);
+          } else if (rootReadCount === 2) {
+            cb([rootReadmeEntry]);
+          } else {
+            cb([]);
+          }
+        },
+      }),
+    };
+
+    fireEvent.drop(dropzone, {
+      dataTransfer: {
+        files: [],
+        items: [
+          {
+            kind: "file",
+            webkitGetAsEntry: () => rootDirEntry,
+          },
+        ],
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/2 files selected/i)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: /upload & index/i }));
+    await waitFor(() => {
+      expect(uploadedForms).toHaveLength(1);
+    });
+
+    const uploadedFiles = uploadedForms[0].getAll("files") as File[];
+    expect(uploadedFiles).toHaveLength(2);
+    const relativePaths = uploadedFiles.map((file) => file.name).sort();
+    expect(relativePaths).toEqual(["my-folder/README.md", "my-folder/src/app.py"]);
+  });
 });

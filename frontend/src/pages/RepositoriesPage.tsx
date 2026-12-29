@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUpRight,
+  Database,
+  FileArchive,
   FolderOpen,
   GitBranch,
   HardDrive,
@@ -9,6 +11,7 @@ import {
   RefreshCw,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import {
   deleteRepo,
@@ -28,19 +31,109 @@ interface RepositoriesPageProps {
 type IngestMode = "github" | "upload" | "local";
 type UploadKind = "zip" | "folder";
 
+interface DroppedFileSystemEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+}
+
+interface DroppedFileEntry extends DroppedFileSystemEntry {
+  file: (
+    successCallback: (file: File) => void,
+    errorCallback?: (error: DOMException) => void
+  ) => void;
+}
+
+interface DroppedDirectoryReader {
+  readEntries: (
+    successCallback: (entries: DroppedFileSystemEntry[]) => void,
+    errorCallback?: (error: DOMException) => void
+  ) => void;
+}
+
+interface DroppedDirectoryEntry extends DroppedFileSystemEntry {
+  createReader: () => DroppedDirectoryReader;
+}
+
+type WebkitDataTransferItem = Omit<DataTransferItem, "webkitGetAsEntry"> & {
+  webkitGetAsEntry?: () => DroppedFileSystemEntry | null;
+};
+
 const CHUNK_SIZE_OPTIONS = [256, 512, 1024];
 
 const STATUS_BADGE: Record<string, string> = {
-  ready: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
-  indexing: "border-sky-500/40 bg-sky-500/10 text-sky-300",
-  pending: "border-amber-500/40 bg-amber-500/10 text-amber-300",
-  failed: "border-rose-500/40 bg-rose-500/10 text-rose-300",
+  ready: "border-sage bg-sage-soft text-sage",
+  indexing: "border-vector bg-vector-soft text-vector",
+  pending: "border-warm bg-warm-soft text-warm",
+  failed: "border-terracotta bg-terracotta-soft text-terracotta",
 };
+
+const UNSUPPORTED_ARCHIVE_RE = /\.(tar\.gz|tgz|tar|gz|rar|7z)$/i;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function attachRelativePath(file: File, relativePath: string): File {
+  if (!relativePath || relativePath === file.name) return file;
+  try {
+    Object.defineProperty(file, "webkitRelativePath", {
+      value: relativePath,
+      configurable: true,
+    });
+  } catch {
+    // Ignore if environment forbids redefining webkitRelativePath.
+  }
+  return file;
+}
+
+function readAllDirectoryEntries(
+  reader: DroppedDirectoryReader
+): Promise<DroppedFileSystemEntry[]> {
+  return new Promise((resolve, reject) => {
+    const entries: DroppedFileSystemEntry[] = [];
+    const readNextBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (batch.length === 0) {
+            resolve(entries);
+            return;
+          }
+          entries.push(...batch);
+          readNextBatch();
+        },
+        (err) => reject(err)
+      );
+    };
+    readNextBatch();
+  });
+}
+
+async function readEntryFiles(
+  entry: DroppedFileSystemEntry,
+  parentPath = ""
+): Promise<File[]> {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => {
+      (entry as DroppedFileEntry).file(resolve, reject);
+    });
+    const relativePath = parentPath ? `${parentPath}/${file.name}` : file.name;
+    return [attachRelativePath(file, relativePath)];
+  }
+
+  if (entry.isDirectory) {
+    const nextParent = parentPath ? `${parentPath}/${entry.name}` : entry.name;
+    const reader = (entry as DroppedDirectoryEntry).createReader();
+    const children = await readAllDirectoryEntries(reader);
+    const nestedLists = await Promise.all(
+      children.map((child) => readEntryFiles(child, nextParent))
+    );
+    return nestedLists.flat();
+  }
+
+  return [];
 }
 
 export default function RepositoriesPage({
@@ -59,6 +152,7 @@ export default function RepositoriesPage({
   const [localPath, setLocalPath] = useState("");
   const [selectedArchive, setSelectedArchive] = useState<File | null>(null);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -103,6 +197,97 @@ export default function RepositoriesPage({
   const resetMessages = () => {
     setFormError(null);
     setFormSuccess(null);
+  };
+
+  const clearUploadSelection = () => {
+    setSelectedArchive(null);
+    setSelectedFiles([]);
+    if (zipInputRef.current) zipInputRef.current.value = "";
+    if (folderInputRef.current) folderInputRef.current.value = "";
+  };
+
+  const handleDrop = async (event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setIsDragOver(false);
+
+    // Capture DataTransfer items synchronously before awaiting async FileSystem reads.
+    const fallbackFiles = Array.from(event.dataTransfer?.files ?? []);
+    const items = Array.from(
+      event.dataTransfer?.items ?? []
+    ) as WebkitDataTransferItem[];
+    const entries = items
+      .map((item) =>
+        typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null
+      )
+      .filter((entry): entry is DroppedFileSystemEntry => entry !== null);
+
+    let resolvedFiles: File[] = [];
+    let hasDirectory = false;
+
+    if (entries.length > 0) {
+      hasDirectory = entries.some((entry) => entry.isDirectory);
+      try {
+        const nested = await Promise.all(entries.map((entry) => readEntryFiles(entry)));
+        resolvedFiles = nested.flat();
+      } catch {
+        resolvedFiles = fallbackFiles;
+        hasDirectory = false;
+      }
+      if (resolvedFiles.length === 0 && !hasDirectory && fallbackFiles.length > 0) {
+        resolvedFiles = fallbackFiles;
+      }
+    } else {
+      resolvedFiles = fallbackFiles;
+    }
+
+    if (resolvedFiles.length === 0) {
+      if (hasDirectory) {
+        clearUploadSelection();
+        setFormSuccess(null);
+        setFormError("The dropped folder contains no files.");
+      }
+      return;
+    }
+
+    const isZipFile = (file: File) => file.name.toLowerCase().endsWith(".zip");
+
+    if (!hasDirectory && resolvedFiles.length === 1 && isZipFile(resolvedFiles[0])) {
+      setUploadKind("zip");
+      setSelectedArchive(resolvedFiles[0]);
+      setSelectedFiles([]);
+      if (folderInputRef.current) folderInputRef.current.value = "";
+      resetMessages();
+      return;
+    }
+
+    if (!hasDirectory && resolvedFiles.some(isZipFile)) {
+      clearUploadSelection();
+      setFormSuccess(null);
+      setFormError(
+        "Drop either a single .zip archive or source files/folders, not mixed or multiple .zip files."
+      );
+      return;
+    }
+
+    if (
+      !hasDirectory &&
+      resolvedFiles.length === 1 &&
+      UNSUPPORTED_ARCHIVE_RE.test(resolvedFiles[0].name)
+    ) {
+      clearUploadSelection();
+      setFormSuccess(null);
+      setFormError(
+        "Unsupported archive format. Drop a .zip archive or an uncompressed project folder/files."
+      );
+      return;
+    }
+
+    setUploadKind("folder");
+    setSelectedFiles(resolvedFiles);
+    setSelectedArchive(null);
+    if (zipInputRef.current) zipInputRef.current.value = "";
+    resetMessages();
   };
 
   const handleIngestSubmit = async (event: React.FormEvent) => {
@@ -163,8 +348,7 @@ export default function RepositoriesPage({
             archive: selectedArchive,
           });
           setFormSuccess(`Uploaded "${accepted.name}" and queued indexing.`);
-          setSelectedArchive(null);
-          if (zipInputRef.current) zipInputRef.current.value = "";
+          clearUploadSelection();
           setRepoName("");
         } else {
           if (selectedFiles.length === 0) {
@@ -180,8 +364,7 @@ export default function RepositoriesPage({
           setFormSuccess(
             `Uploaded ${selectedFiles.length} files as "${accepted.name}" and queued indexing.`
           );
-          setSelectedFiles([]);
-          if (folderInputRef.current) folderInputRef.current.value = "";
+          clearUploadSelection();
           setRepoName("");
         }
       }
@@ -212,22 +395,39 @@ export default function RepositoriesPage({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="mx-auto max-w-6xl space-y-6">
+      {/* Page Header */}
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <h2 className="text-lg font-semibold tracking-tight text-ink">Repositories</h2>
+          <p className="text-xs text-ink-muted">
+            Ingest GitHub repositories, drop a .zip archive or project folder, or mount a local
+            path under <code className="font-mono text-ink-secondary">/repos</code>.
+          </p>
+        </div>
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-subtle bg-surface px-2.5 py-1 font-mono text-[11px] text-ink-secondary">
+          <Database className="h-3.5 w-3.5 text-sage" />
+          {repos.length} indexed
+        </span>
+      </div>
+
       {/* Ingestion Card */}
-      <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80 shadow-lg shadow-black/20">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 bg-slate-900 px-5 py-3">
-          <h2 className="text-sm font-semibold text-slate-100">Ingest Repository</h2>
-          <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-1">
+      <section className="overflow-hidden rounded-2xl border border-subtle bg-elevated shadow-sm">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-subtle bg-surface px-5 py-3">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-ink">
+            Ingest Repository
+          </h3>
+          <div className="flex flex-wrap rounded-xl border border-subtle bg-canvas p-1">
             <button
               type="button"
               onClick={() => {
                 setMode("github");
                 resetMessages();
               }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 mode === "github"
-                  ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "border border-sage bg-sage-soft text-sage shadow-sm"
+                  : "border border-transparent text-ink-secondary hover:bg-muted hover:text-ink"
               }`}
             >
               <GitBranch className="h-3.5 w-3.5" />
@@ -239,10 +439,10 @@ export default function RepositoriesPage({
                 setMode("upload");
                 resetMessages();
               }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 mode === "upload"
-                  ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "border border-sage bg-sage-soft text-sage shadow-sm"
+                  : "border border-transparent text-ink-secondary hover:bg-muted hover:text-ink"
               }`}
             >
               <Upload className="h-3.5 w-3.5" />
@@ -254,10 +454,10 @@ export default function RepositoriesPage({
                 setMode("local");
                 resetMessages();
               }}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 mode === "local"
-                  ? "bg-emerald-500/20 text-emerald-300 ring-1 ring-emerald-500/40"
-                  : "text-slate-400 hover:text-slate-200"
+                  ? "border border-sage bg-sage-soft text-sage shadow-sm"
+                  : "border border-transparent text-ink-secondary hover:bg-muted hover:text-ink"
               }`}
             >
               <HardDrive className="h-3.5 w-3.5" />
@@ -272,7 +472,7 @@ export default function RepositoriesPage({
               <div className="md:col-span-6">
                 <label
                   htmlFor="gh-url-input"
-                  className="mb-1.5 block text-xs font-medium text-slate-300"
+                  className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
                 >
                   GitHub Repository URL
                 </label>
@@ -283,13 +483,13 @@ export default function RepositoriesPage({
                   value={githubUrl}
                   onChange={(event) => setGithubUrl(event.target.value)}
                   placeholder="https://github.com/owner/repo"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500"
+                  className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
                 />
               </div>
               <div className="md:col-span-3">
                 <label
                   htmlFor="gh-branch-input"
-                  className="mb-1.5 block text-xs font-medium text-slate-300"
+                  className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
                 >
                   Branch (optional)
                 </label>
@@ -299,13 +499,13 @@ export default function RepositoriesPage({
                   value={githubBranch}
                   onChange={(event) => setGithubBranch(event.target.value)}
                   placeholder="main"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500"
+                  className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
                 />
               </div>
               <div className="md:col-span-3">
                 <label
                   htmlFor="repo-name-input"
-                  className="mb-1.5 block text-xs font-medium text-slate-300"
+                  className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
                 >
                   Display Name (optional)
                 </label>
@@ -315,7 +515,7 @@ export default function RepositoriesPage({
                   value={repoName}
                   onChange={(event) => setRepoName(event.target.value)}
                   placeholder="auto-derived"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500"
+                  className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
                 />
               </div>
             </div>
@@ -323,18 +523,19 @@ export default function RepositoriesPage({
 
           {mode === "upload" && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex rounded-xl border border-subtle bg-surface p-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => {
                       setUploadKind("zip");
                       setSelectedFiles([]);
+                      resetMessages();
                     }}
-                    className={`rounded-md px-3 py-1 font-medium transition ${
+                    className={`rounded-lg px-3 py-1 font-medium transition ${
                       uploadKind === "zip"
-                        ? "bg-slate-800 text-slate-100"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "border border-strong bg-elevated text-ink shadow-sm"
+                        : "border border-transparent text-ink-secondary hover:text-ink"
                     }`}
                   >
                     .zip Archive
@@ -344,79 +545,156 @@ export default function RepositoriesPage({
                     onClick={() => {
                       setUploadKind("folder");
                       setSelectedArchive(null);
+                      resetMessages();
                     }}
-                    className={`rounded-md px-3 py-1 font-medium transition ${
+                    className={`rounded-lg px-3 py-1 font-medium transition ${
                       uploadKind === "folder"
-                        ? "bg-slate-800 text-slate-100"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "border border-strong bg-elevated text-ink shadow-sm"
+                        : "border border-transparent text-ink-secondary hover:text-ink"
                     }`}
                   >
                     Folder Picker
                   </button>
                 </div>
-                <span className="text-xs text-slate-500">
+                <span className="text-xs text-ink-muted">
                   Max 50 MB archive / 2,000 files; zip-slip protected server-side.
                 </span>
               </div>
 
               <div className="grid gap-4 md:grid-cols-12">
                 <div className="md:col-span-8">
-                  {uploadKind === "zip" ? (
-                    <>
-                      <label
-                        htmlFor="upload-zip-input"
-                        className="mb-1.5 block text-xs font-medium text-slate-300"
+                  <div
+                    data-testid="upload-dropzone"
+                    data-drag-over={isDragOver ? "true" : "false"}
+                    onDragEnter={(event) => {
+                      event.preventDefault();
+                      setIsDragOver(true);
+                    }}
+                    onDragOver={(event) => {
+                      event.preventDefault();
+                      if (!isDragOver) setIsDragOver(true);
+                    }}
+                    onDragLeave={(event) => {
+                      const nextTarget = event.relatedTarget as Node | null;
+                      if (!nextTarget || !event.currentTarget.contains(nextTarget)) {
+                        setIsDragOver(false);
+                      }
+                    }}
+                    onDrop={(event) => {
+                      void handleDrop(event);
+                    }}
+                    className={`rounded-2xl border-2 border-dashed p-4 transition ${
+                      isDragOver
+                        ? "border-sage bg-sage-soft shadow-sm"
+                        : "border-strong bg-canvas hover:border-sage"
+                    }`}
+                  >
+                    <div className="mb-3 flex items-start gap-3">
+                      <div
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+                          isDragOver
+                            ? "border-sage bg-elevated text-sage"
+                            : "border-subtle bg-surface text-ink-secondary"
+                        }`}
                       >
-                        .zip Archive
-                      </label>
-                      <input
-                        ref={zipInputRef}
-                        id="upload-zip-input"
-                        type="file"
-                        accept=".zip,application/zip"
-                        onChange={(event) => {
-                          setSelectedArchive(event.target.files?.[0] ?? null);
-                        }}
-                        className="block w-full rounded-lg border border-dashed border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-100 hover:file:bg-slate-700"
-                      />
-                      {selectedArchive && (
-                        <p className="mt-1.5 font-mono text-[11px] text-emerald-300">
-                          {selectedArchive.name} ({formatBytes(selectedArchive.size)})
+                        {uploadKind === "zip" ? (
+                          <FileArchive className="h-4 w-4" />
+                        ) : (
+                          <FolderOpen className="h-4 w-4" />
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-ink">
+                          {isDragOver
+                            ? "Release to stage files for upload"
+                            : "Drag & drop a .zip archive or project folder here"}
                         </p>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <label
-                        htmlFor="upload-folder-input"
-                        className="mb-1.5 block text-xs font-medium text-slate-300"
-                      >
-                        Project Folder
-                      </label>
-                      <input
-                        ref={folderInputRef}
-                        id="upload-folder-input"
-                        type="file"
-                        multiple
-                        onChange={(event) => {
-                          setSelectedFiles(Array.from(event.target.files ?? []));
-                        }}
-                        className="block w-full rounded-lg border border-dashed border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-300 file:mr-3 file:rounded-md file:border-0 file:bg-slate-800 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-100 hover:file:bg-slate-700"
-                      />
-                      {selectedFiles.length > 0 && (
-                        <p className="mt-1.5 inline-flex items-center gap-1.5 font-mono text-[11px] text-emerald-300">
-                          <FolderOpen className="h-3.5 w-3.5" />
-                          {selectedFiles.length} files selected ({formatBytes(totalFolderBytes)})
+                        <p className="mt-0.5 text-[11px] text-ink-muted">
+                          Automatically switches between .zip archive and multi-file folder mode, or
+                          browse using the picker below.
                         </p>
-                      )}
-                    </>
-                  )}
+                      </div>
+                    </div>
+
+                    {uploadKind === "zip" ? (
+                      <div>
+                        <label
+                          htmlFor="upload-zip-input"
+                          className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
+                        >
+                          .zip Archive
+                        </label>
+                        <input
+                          ref={zipInputRef}
+                          id="upload-zip-input"
+                          type="file"
+                          accept=".zip,application/zip"
+                          onChange={(event) => {
+                            setSelectedArchive(event.target.files?.[0] ?? null);
+                            resetMessages();
+                          }}
+                          className="block w-full rounded-xl border border-subtle bg-elevated px-3 py-2 text-xs text-ink-secondary file:mr-3 file:rounded-lg file:border-0 file:bg-surface file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-ink hover:file:bg-muted"
+                        />
+                        {selectedArchive && (
+                          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-sage bg-sage-soft px-3 py-1.5">
+                            <span className="truncate font-mono text-[11px] text-sage">
+                              {selectedArchive.name} ({formatBytes(selectedArchive.size)})
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="Clear selected archive"
+                              onClick={() => clearUploadSelection()}
+                              className="rounded p-0.5 text-sage transition hover:bg-elevated"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div>
+                        <label
+                          htmlFor="upload-folder-input"
+                          className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
+                        >
+                          Project Folder
+                        </label>
+                        <input
+                          ref={folderInputRef}
+                          id="upload-folder-input"
+                          type="file"
+                          multiple
+                          onChange={(event) => {
+                            setSelectedFiles(Array.from(event.target.files ?? []));
+                            resetMessages();
+                          }}
+                          className="block w-full rounded-xl border border-subtle bg-elevated px-3 py-2 text-xs text-ink-secondary file:mr-3 file:rounded-lg file:border-0 file:bg-surface file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-ink hover:file:bg-muted"
+                        />
+                        {selectedFiles.length > 0 && (
+                          <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-sage bg-sage-soft px-3 py-1.5">
+                            <span className="inline-flex items-center gap-1.5 truncate font-mono text-[11px] text-sage">
+                              <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                              {selectedFiles.length} files selected ({formatBytes(totalFolderBytes)})
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="Clear selected files"
+                              onClick={() => clearUploadSelection()}
+                              className="rounded p-0.5 text-sage transition hover:bg-elevated"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 <div className="md:col-span-4">
                   <label
                     htmlFor="upload-name-input"
-                    className="mb-1.5 block text-xs font-medium text-slate-300"
+                    className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
                   >
                     Display Name (optional)
                   </label>
@@ -426,7 +704,7 @@ export default function RepositoriesPage({
                     value={repoName}
                     onChange={(event) => setRepoName(event.target.value)}
                     placeholder="auto-derived"
-                    className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500"
+                    className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
                   />
                 </div>
               </div>
@@ -438,9 +716,10 @@ export default function RepositoriesPage({
               <div className="md:col-span-8">
                 <label
                   htmlFor="local-path-input"
-                  className="mb-1.5 block text-xs font-medium text-slate-300"
+                  className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
                 >
-                  Container-Mounted Local Path (under <code className="font-mono text-slate-400">/repos</code>)
+                  Container-Mounted Local Path (under{" "}
+                  <code className="font-mono lowercase text-ink-secondary">/repos</code>)
                 </label>
                 <input
                   id="local-path-input"
@@ -449,13 +728,13 @@ export default function RepositoriesPage({
                   value={localPath}
                   onChange={(event) => setLocalPath(event.target.value)}
                   placeholder="/repos/my-project"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500"
+                  className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 font-mono text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
                 />
               </div>
               <div className="md:col-span-4">
                 <label
                   htmlFor="local-name-input"
-                  className="mb-1.5 block text-xs font-medium text-slate-300"
+                  className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-ink-muted"
                 >
                   Display Name (optional)
                 </label>
@@ -465,31 +744,33 @@ export default function RepositoriesPage({
                   value={repoName}
                   onChange={(event) => setRepoName(event.target.value)}
                   placeholder="auto-derived"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 outline-none focus:border-emerald-500"
+                  className="w-full rounded-xl border border-strong bg-canvas px-3 py-2 text-sm text-ink placeholder-ink-muted outline-none transition focus:border-sage"
                 />
               </div>
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-800 pt-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="text-xs font-medium text-slate-400">Chunk sizes:</span>
+          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-subtle pt-4">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-muted">
+                Chunk sizes
+              </span>
               {CHUNK_SIZE_OPTIONS.map((size) => {
                 const checked = chunkSizes.includes(size);
                 return (
                   <label
                     key={size}
-                    className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1 font-mono text-xs transition ${
+                    className={`inline-flex cursor-pointer items-center gap-2 rounded-xl border px-3 py-1 font-mono text-xs transition ${
                       checked
-                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                        : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+                        ? "border-sage bg-sage-soft text-sage"
+                        : "border-strong bg-canvas text-ink-secondary hover:bg-muted hover:text-ink"
                     }`}
                   >
                     <input
                       type="checkbox"
                       checked={checked}
                       onChange={() => toggleChunkSize(size)}
-                      className="accent-emerald-500"
+                      style={{ accentColor: "var(--accent-primary)" }}
                     />
                     {size}
                   </label>
@@ -500,7 +781,7 @@ export default function RepositoriesPage({
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
+              className="inline-flex items-center gap-2 rounded-xl bg-sage px-4 py-2 text-sm font-semibold text-elevated shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
               {mode === "upload" ? "Upload & Index" : "Ingest Repository"}
@@ -508,14 +789,14 @@ export default function RepositoriesPage({
           </div>
 
           {formError && (
-            <div className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+            <div className="flex items-center gap-2 rounded-xl border border-terracotta bg-terracotta-soft px-3 py-2 text-xs text-terracotta">
               <AlertCircle className="h-4 w-4 shrink-0" />
               <span>{formError}</span>
             </div>
           )}
 
           {formSuccess && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+            <div className="rounded-xl border border-sage bg-sage-soft px-3 py-2 text-xs text-sage">
               {formSuccess}
             </div>
           )}
@@ -523,15 +804,17 @@ export default function RepositoriesPage({
       </section>
 
       {/* Repository List */}
-      <section className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/80 shadow-lg shadow-black/20">
-        <header className="flex items-center justify-between border-b border-slate-800 bg-slate-900 px-5 py-3">
+      <section className="overflow-hidden rounded-2xl border border-subtle bg-elevated shadow-sm">
+        <header className="flex items-center justify-between border-b border-subtle bg-surface px-5 py-3">
           <div className="flex items-center gap-3">
-            <h2 className="text-sm font-semibold text-slate-100">Indexed Repositories</h2>
-            <span className="rounded-full bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-ink">
+              Indexed Repositories
+            </h3>
+            <span className="rounded-full border border-subtle bg-elevated px-2 py-0.5 font-mono text-[11px] text-ink-secondary">
               {repos.length}
             </span>
             {hasActiveJobs && (
-              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-sky-300">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-vector">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 polling…
               </span>
@@ -540,7 +823,7 @@ export default function RepositoriesPage({
           <button
             type="button"
             onClick={() => void onRefresh()}
-            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-600 hover:text-slate-100"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-strong bg-canvas px-3 py-1.5 text-xs font-medium text-ink-secondary transition hover:bg-muted hover:text-ink"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Refresh
@@ -548,20 +831,22 @@ export default function RepositoriesPage({
         </header>
 
         {error && (
-          <div className="border-b border-rose-500/30 bg-rose-500/10 px-5 py-2.5 text-xs text-rose-300">
+          <div className="border-b border-terracotta bg-terracotta-soft px-5 py-2.5 text-xs text-terracotta">
             {error}
           </div>
         )}
 
         {repos.length === 0 ? (
-          <div className="px-5 py-12 text-center text-sm text-slate-500">
-            {loading ? "Loading repositories…" : "No repositories indexed yet. Use the form above to add one."}
+          <div className="px-5 py-12 text-center text-sm text-ink-muted">
+            {loading
+              ? "Loading repositories…"
+              : "No repositories indexed yet. Use the form above to add one."}
           </div>
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
-                <tr className="border-b border-slate-800 bg-slate-950/60 font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                <tr className="border-b border-subtle bg-surface font-mono text-[11px] uppercase tracking-wider text-ink-muted">
                   <th className="px-5 py-2.5 font-medium">Repository</th>
                   <th className="px-4 py-2.5 font-medium">Source</th>
                   <th className="px-4 py-2.5 font-medium">Status</th>
@@ -571,11 +856,11 @@ export default function RepositoriesPage({
                   <th className="px-5 py-2.5 text-right font-medium">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/80">
+              <tbody className="divide-y divide-subtle">
                 {repos.map((repo) => {
                   const statusClass =
                     STATUS_BADGE[repo.status] ??
-                    "border-slate-700 bg-slate-800 text-slate-300";
+                    "border-subtle bg-surface text-ink-secondary";
                   const isWorking =
                     repo.status === "pending" || repo.status === "indexing";
 
@@ -583,28 +868,28 @@ export default function RepositoriesPage({
                     <tr
                       key={repo.id}
                       data-testid={`repo-row-${repo.id}`}
-                      className="hover:bg-slate-800/40"
+                      className="transition hover:bg-surface"
                     >
                       <td className="px-5 py-3">
-                        <div className="font-medium text-slate-100">{repo.name}</div>
+                        <div className="font-medium text-ink">{repo.name}</div>
                         <div
-                          className="max-w-xs truncate font-mono text-[11px] text-slate-500"
+                          className="max-w-xs truncate font-mono text-[11px] text-ink-muted"
                           title={repo.source_uri}
                         >
                           {repo.source_uri}
                         </div>
                         {repo.error_message && (
-                          <p className="mt-1 max-w-md text-[11px] text-rose-300">
+                          <p className="mt-1 max-w-md text-[11px] text-terracotta">
                             {repo.error_message}
                           </p>
                         )}
                       </td>
                       <td className="px-4 py-3">
-                        <span className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                        <span className="rounded-lg border border-subtle bg-canvas px-2 py-0.5 font-mono text-[11px] text-ink-secondary">
                           {repo.source_type}
                         </span>
                         {repo.branch && (
-                          <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                          <span className="ml-1.5 font-mono text-[11px] text-ink-muted">
                             @{repo.branch}
                           </span>
                         )}
@@ -617,15 +902,15 @@ export default function RepositoriesPage({
                           {repo.status}
                         </span>
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-200">
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
                         {repo.file_count}
                       </td>
-                      <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-200">
+                      <td className="px-4 py-3 text-right font-mono tabular-nums text-ink">
                         {repo.chunk_count}
                       </td>
-                      <td className="px-4 py-3 font-mono text-[11px] text-slate-400">
+                      <td className="px-4 py-3 font-mono text-[11px] text-ink-secondary">
                         <div>{repo.embedding_model}</div>
-                        <div className="text-slate-600">{repo.embedding_dim}d</div>
+                        <div className="text-ink-muted">{repo.embedding_dim}d</div>
                       </td>
                       <td className="px-5 py-3">
                         <div className="flex items-center justify-end gap-2">
@@ -633,7 +918,7 @@ export default function RepositoriesPage({
                             <button
                               type="button"
                               onClick={() => onSelectForAsk(repo.id)}
-                              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500/20"
+                              className="inline-flex items-center gap-1 rounded-lg border border-sage bg-sage-soft px-2.5 py-1 text-[11px] font-medium text-sage transition hover:opacity-85"
                             >
                               Ask
                               <ArrowUpRight className="h-3 w-3" />
@@ -646,14 +931,14 @@ export default function RepositoriesPage({
                                 type="button"
                                 disabled={deletingId === repo.id}
                                 onClick={() => void handleDelete(repo.id)}
-                                className="rounded-md bg-rose-500 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-400 disabled:opacity-50"
+                                className="rounded-lg bg-terracotta px-2 py-1 text-[11px] font-semibold text-elevated transition hover:opacity-90 disabled:opacity-50"
                               >
                                 {deletingId === repo.id ? "…" : "Confirm"}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteId(null)}
-                                className="rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:bg-slate-800"
+                                className="rounded-lg border border-strong bg-canvas px-2 py-1 text-[11px] text-ink-secondary hover:bg-muted hover:text-ink"
                               >
                                 Cancel
                               </button>
@@ -663,7 +948,7 @@ export default function RepositoriesPage({
                               type="button"
                               aria-label={`Delete ${repo.name}`}
                               onClick={() => setConfirmDeleteId(repo.id)}
-                              className="rounded-md border border-transparent p-1.5 text-slate-400 transition hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-300"
+                              className="rounded-lg border border-transparent p-1.5 text-ink-muted transition hover:border-terracotta hover:bg-terracotta-soft hover:text-terracotta"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
